@@ -235,6 +235,176 @@ class ResolvePanelTests(unittest.TestCase):
         self.assertGreater(panel._version_tuple("3.3.10"), panel._version_tuple("3.3.9"))
 
 
+class InPlaceItem:
+    """Parte de un clip en una pista, con lo mínimo de Resolve 21.1+."""
+
+    def __init__(self, timeline, kind, track, media, start, end, source_first, ratio):
+        self.timeline, self.kind, self.track, self.media = timeline, kind, track, media
+        self.start, self.end, self.source_first, self.ratio = start, end, source_first, ratio
+        self.linked, self.attributes = [], None
+        self.right = 100  # cuadros que sobran del archivo a la derecha
+
+    def GetMediaPoolItem(self): return self.media
+    def GetName(self): return "charla.mp4"
+    def GetStart(self, subframe=False): return self.start
+    def GetEnd(self, subframe=False): return self.end
+    def GetTrackTypeAndIndex(self): return [self.kind, self.track]
+    def GetSourceStartFrame(self): return self.source_first
+    def GetSourceEndFrame(self): return self.source_first + (self.end - self.start) * self.ratio
+    def GetLinkedItems(self): return list(self.linked)
+    def GetRightOffset(self): return self.right
+
+    def SetRightOffset(self, offset, subframe=False, linked=True):
+        self.end -= int(round(offset - self.right))
+        self.right = offset
+        return True
+
+    def CopyAttributes(self, targets, options):
+        for target in targets:
+            target.attributes = options
+        return True
+
+
+class InPlaceTimeline(FakeTimeline):
+    def __init__(self):
+        super().__init__("Edición")
+        self.tracks = {}
+        self.copies = []
+
+    def GetUniqueId(self): return "tl-1"
+    def GetStartFrame(self): return 86400
+    def GetSetting(self, key): return {"timelineFrameRate": "24"}.get(key, "")
+    def GetTrackCount(self, kind): return 2 if kind == "video" else 2
+    def GetItemListInTrack(self, kind, index):
+        return sorted(self.tracks.get((kind, index), []), key=lambda item: item.start)
+
+    def DuplicateTimeline(self, name):
+        self.copies.append(name)
+        return FakeTimeline(name)
+
+    def SetClipsLinked(self, items, linked):
+        for item in items:
+            item.linked = [other for other in items if other is not item]
+        return True
+
+    def DeleteClips(self, items, ripple=False):
+        """Ripple de Resolve: quita ese rango en TODAS las pistas y recorre lo de después."""
+        start, end = items[0].start, items[0].end
+        for item in items:
+            self.tracks[(item.kind, item.track)].remove(item)
+        span = end - start
+        for track in self.tracks.values():
+            for other in list(track):
+                if other.end <= start:
+                    continue
+                if other.start >= end:
+                    other.start -= span; other.end -= span
+                elif other.start >= start and other.end <= end:
+                    track.remove(other)
+                else:  # cruza el silencio: pierde lo que estaba encima
+                    inside = min(end, other.end) - max(start, other.start)
+                    length = other.end - other.start - inside
+                    other.start = min(other.start, start)
+                    other.end = other.start + length
+        return True
+
+
+class InPlacePool:
+    def __init__(self, timeline):
+        self.timeline = timeline
+        self.infos = []
+
+    def AppendToTimeline(self, infos):
+        placed = []
+        for info in infos:
+            kind = "video" if info["mediaType"] == 1 else "audio"
+            ratio = 30 / 24
+            # Resolve trunca los cuadros fraccionarios del archivo: la parte sale 1 cuadro corta.
+            length = int((int(info["endFrame"]) - int(info["startFrame"])) / ratio)
+            item = InPlaceItem(self.timeline, kind, info["trackIndex"], info["mediaPoolItem"],
+                               info["recordFrame"], info["recordFrame"] + length, info["startFrame"], ratio)
+            self.timeline.tracks.setdefault((kind, info["trackIndex"]), []).append(item)
+            placed.append(item)
+            self.infos.append(info)
+        return placed
+
+
+def make_in_place():
+    media = FakeMediaItem(fps="30")
+    timeline = InPlaceTimeline()
+    S = 86400
+    video = InPlaceItem(timeline, "video", 1, media, S, S + 480, 0, 30 / 24)
+    audio = InPlaceItem(timeline, "audio", 1, media, S, S + 480, 0, 30 / 24)
+    video.linked, audio.linked = [audio], [video]
+    music = InPlaceItem(timeline, "audio", 2, media, S + 700, S + 772, 0, 30 / 24)
+    title = InPlaceItem(timeline, "video", 2, None, S + 200, S + 260, 0, 1)
+    timeline.tracks = {("video", 1): [video], ("audio", 1): [audio], ("audio", 2): [music],
+                       ("video", 2): [title]}
+    timeline.selected = [video]
+    project = FakeProject(timeline)
+    project.pool = InPlacePool(timeline)
+    bridge = panel.ResolveBridge(FakeResolve(project))
+    return bridge, project, timeline, (video, audio, music, title)
+
+
+class InPlaceTests(unittest.TestCase):
+    KEPT = [(0, 4.16), (6.86, 12.16), (13.86, 20.0)]
+
+    def test_plan_cuts_covers_clip_without_gaps(self):
+        bridge, _, _, _ = make_in_place()
+        source = bridge.find_source()
+        segments = panel.plan_cuts(source, self.KEPT)
+        S = 86400
+        self.assertEqual(segments, [(S, S + 100, True), (S + 100, S + 165, False),
+                                    (S + 165, S + 292, True), (S + 292, S + 333, False),
+                                    (S + 333, S + 480, True)])
+        self.assertEqual(panel.plan_cuts(source, [(0, 20)]), [(S, S + 480, True)])
+        # Silencio al principio y al final.
+        self.assertEqual(panel.plan_cuts(source, [(1, 19)]),
+                         [(S, S + 24, False), (S + 24, S + 456, True), (S + 456, S + 480, False)])
+
+    def test_removes_silences_and_ripples_other_tracks(self):
+        bridge, project, timeline, (video, audio, music, title) = make_in_place()
+        source = bridge.find_source()
+        done = bridge.remove_in_place(source, self.KEPT)
+        S = 86400
+        spans = lambda kind, index: [(i.start - S, i.end - S) for i in timeline.GetItemListInTrack(kind, index)]
+        self.assertEqual(done["cuts"], 2)
+        self.assertEqual(done["removedFrames"], 106)
+        self.assertEqual(done["backup"], "Edición (antes de Gota)")
+        self.assertIs(project.current, timeline)
+        self.assertEqual(spans("video", 1), [(0, 100), (100, 227), (227, 374)])
+        self.assertEqual(spans("audio", 1), [(0, 100), (100, 227), (227, 374)])
+        self.assertEqual(spans("audio", 2), [(594, 666)])      # música: −106
+        self.assertEqual(spans("video", 2), [(135, 195)])      # título: solo −65 (está antes del 2.º)
+        pieces = timeline.GetItemListInTrack("video", 1)
+        self.assertEqual(pieces[1].attributes["allVideoAttributes"], True)
+        self.assertEqual(len(pieces[1].linked), 1)
+        self.assertEqual(pieces[1].linked[0].kind, "audio")
+        # Cuadros del archivo fraccionarios, del mismo archivo, en su pista.
+        info = project.pool.infos[0]
+        self.assertEqual((info["mediaType"], info["trackIndex"], info["recordFrame"]), (1, 1, S + 100))
+        self.assertAlmostEqual(info["startFrame"], 125.0)
+        self.assertAlmostEqual(info["endFrame"], 206.25)
+
+    def test_refuses_when_clip_changed_after_analysis(self):
+        bridge, _, _, (video, _, _, _) = make_in_place()
+        source = bridge.find_source()
+        video.end -= 10
+        with self.assertRaisesRegex(panel.GotaError, "cambió"):
+            bridge.remove_in_place(source, self.KEPT)
+
+    def test_refuses_speed_changes_and_nothing_to_cut(self):
+        bridge, _, timeline, _ = make_in_place()
+        source = bridge.find_source()
+        with self.assertRaisesRegex(panel.GotaError, "No hay silencios"):
+            bridge.remove_in_place(source, [(0, 20)])
+        source.source_end = 10.0  # 10 s del archivo en 20 s de línea de tiempo = cámara lenta
+        with self.assertRaisesRegex(panel.GotaError, "velocidad"):
+            bridge.remove_in_place(source, self.KEPT)
+        self.assertEqual(timeline.copies, [])  # sin copia: no se tocó nada
+
+
 class InstallScriptTests(unittest.TestCase):
     def test_copies_only_when_resolve_exists_and_updates_changes(self):
         with tempfile.TemporaryDirectory() as folder:

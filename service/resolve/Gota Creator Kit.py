@@ -152,11 +152,49 @@ def parse_fps(value, fallback: float = 0.0) -> float:
     return fps if fps > 0 else fallback
 
 
+def _safe_call(obj, name: str, *args):
+    try:
+        return getattr(obj, name)(*args)
+    except Exception:  # noqa: BLE001 - función ausente en esta versión de Resolve
+        return None
+
+
+def _safe_int(obj, name: str):
+    value = _safe_call(obj, name)
+    return None if value is None else int(value)
+
+
+def plan_cuts(source, kept: list[tuple[float, float]]) -> list[tuple[int, int, bool]]:
+    """Tramos del clip en cuadros de la línea de tiempo: (inicio, fin, ¿se queda?).
+
+    Cubren el clip completo, sin huecos. Lo que no está en «kept» es silencio.
+    """
+    first, last = source.record_start, source.record_end
+
+    def frame(seconds: float) -> int:
+        value = first + int(round((seconds - source.source_start) * source.timeline_fps))
+        return min(last, max(first, value))
+
+    segments, position = [], first
+    for start, end in sorted(kept):
+        a, b = max(frame(start), position), frame(end)
+        if b <= a:
+            continue
+        if a > position:
+            segments.append((position, a, False))
+        segments.append((a, b, True))
+        position = b
+    if position < last:
+        segments.append((position, last, False))
+    return segments
+
+
 class Source:
     """El clip del que se leen los tiempos: dónde está en el archivo y en la línea de tiempo."""
 
     def __init__(self, item, media_item, path: str, source_start: float, source_end: float,
-                 record_start: int, clip_fps: float, timeline_fps: float, timeline_start: int):
+                 record_start: int, clip_fps: float, timeline_fps: float, timeline_start: int,
+                 record_end: int | None = None, timeline_id: str = ""):
         self.item = item
         self.media_item = media_item
         self.path = path
@@ -166,6 +204,10 @@ class Source:
         self.clip_fps = clip_fps
         self.timeline_fps = timeline_fps
         self.timeline_start = timeline_start
+        if record_end is None:
+            record_end = record_start + int(round((source_end - source_start) * timeline_fps))
+        self.record_end = record_end
+        self.timeline_id = timeline_id
 
     @property
     def name(self) -> str:
@@ -230,7 +272,9 @@ class ResolveBridge:
             if end - start <= 0.05:
                 continue
             return Source(item, media_item, path, start, end, int(item.GetStart()),
-                          clip_fps, timeline_fps, timeline_start)
+                          clip_fps, timeline_fps, timeline_start,
+                          record_end=_safe_int(item, "GetEnd"),
+                          timeline_id=str(_safe_call(timeline, "GetUniqueId") or ""))
         raise GotaError(
             "No encontré un clip con archivo en la línea de tiempo. Selecciona tu "
             "video (no un clip compuesto ni un título) y vuelve a intentarlo."
@@ -292,6 +336,99 @@ class ResolveBridge:
         if not placed:
             raise GotaError("Resolve no colocó las partes en la línea de tiempo nueva.")
         return timeline, len(infos)
+
+    # --- quitar silencios en la misma línea de tiempo
+    def _backup(self, timeline) -> str:
+        name = self._unique_name(f"{timeline.GetName()} (antes de Gota)")
+        copy = _safe_call(timeline, "DuplicateTimeline", name)
+        self.project().SetCurrentTimeline(timeline)
+        if not copy:
+            raise GotaError("Resolve no dejó hacer la copia de seguridad de la línea de tiempo; "
+                            "no se cambió nada. Usa «Crear línea de tiempo sin silencios».")
+        return copy.GetName() or name
+
+    def remove_in_place(self, source: Source, kept: list[tuple[float, float]]) -> dict:
+        """Corta el clip en partes y borra las de silencio con «ripple»: todo lo que está
+        después (otras pistas incluidas) se recorre a la izquierda.
+
+        Probado en Resolve Studio 21.2: AppendToTimeline con recordFrame coloca cada parte
+        en su lugar; con cuadros fraccionarios del archivo Resolve deja huecos de 1 cuadro,
+        por eso se cierran estirando la parte anterior; DeleteClips(…, True) recorre las
+        demás pistas exactamente lo que se quitó.
+        """
+        timeline = self.timeline()
+        item = source.item
+        if source.timeline_id and str(_safe_call(timeline, "GetUniqueId") or "") != source.timeline_id:
+            raise GotaError("Esa no es la línea de tiempo que analizaste. Vuelve a ella o "
+                            "analiza de nuevo.")
+        if (_safe_int(item, "GetStart"), _safe_int(item, "GetEnd")) != (source.record_start, source.record_end):
+            raise GotaError("El clip cambió desde el análisis. Vuelve a «Analizar silencios».")
+        if not hasattr(timeline, "DeleteClips") or not hasattr(item, "SetRightOffset"):
+            raise GotaError("Esto necesita DaVinci Resolve 21.1 o posterior. Usa «Crear línea "
+                            "de tiempo sin silencios».")
+        segments = plan_cuts(source, kept)
+        cuts = [segment for segment in segments if not segment[2]]
+        if not cuts or not any(segment[2] for segment in segments):
+            raise GotaError("No hay silencios que quitar en este clip.")
+        file_seconds = source.source_end - source.source_start
+        timeline_seconds = (source.record_end - source.record_start) / source.timeline_fps
+        if abs(file_seconds - timeline_seconds) > 2.0 / source.timeline_fps:
+            raise GotaError("El clip tiene cambio de velocidad; así no puedo cortarlo en su lugar. "
+                            "Usa «Crear línea de tiempo sin silencios».")
+
+        members = [item] + [linked for linked in (_safe_call(item, "GetLinkedItems") or [])
+                            if linked and _safe_call(linked, "GetMediaPoolItem")]
+        backup = self._backup(timeline)
+        media_pool = self.media_pool()
+        first, last = source.record_start, source.record_end
+        ratio = source.clip_fps / source.timeline_fps
+        pieces = [[] for _ in segments]   # partes de cada tramo (video y audio)
+        for member in members:
+            kind, track = (list(member.GetTrackTypeAndIndex() or ["video", 1]) + [1])[:2]
+            media_type = 1 if kind == "video" else 2
+            media = member.GetMediaPoolItem()
+            source_first = float(member.GetSourceStartFrame())
+            # El clip original se queda como el primer tramo.
+            member.SetRightOffset(float(member.GetRightOffset()) + (last - segments[0][1]), False, False)
+            own = [member]
+            pieces[0].append(member)
+            for index, (start, end, _) in enumerate(segments[1:], 1):
+                placed = media_pool.AppendToTimeline([{
+                    "mediaPoolItem": media,
+                    "startFrame": source_first + (start - first) * ratio,
+                    "endFrame": source_first + (end - first) * ratio,
+                    "mediaType": media_type, "trackIndex": int(track), "recordFrame": start,
+                }]) or []
+                if not placed:
+                    raise GotaError(f"Resolve no colocó la parte {index + 1}. Tu copia "
+                                    f"«{backup}» quedó intacta.")
+                piece = placed[0]
+                pieces[index].append(piece)
+                own.append(piece)
+            for before, after in zip(own, own[1:]):
+                gap = int(after.GetStart()) - int(before.GetEnd())
+                if gap > 0:
+                    before.SetRightOffset(float(before.GetRightOffset()) - gap, False, False)
+            copies = own[1:]
+            if kind == "video":
+                _safe_call(member, "CopyAttributes", copies,
+                           {"allVideoAttributes": True, "clipColor": True})
+                _safe_call(member, "CopyGrades", copies)
+            else:
+                _safe_call(member, "CopyAttributes", copies, {"allAudioAttributes": True})
+        if len(members) > 1:
+            for group in pieces[1:]:
+                _safe_call(timeline, "SetClipsLinked", group, True)
+        removed = 0
+        for index in reversed(range(len(segments))):
+            start, end, keep = segments[index]
+            if keep:
+                continue
+            if not timeline.DeleteClips(pieces[index], True):
+                raise GotaError(f"Resolve no dejó borrar el silencio en el cuadro {start}. "
+                                f"Tu copia «{backup}» quedó intacta.")
+            removed += end - start
+        return {"cuts": len(cuts), "removedFrames": removed, "backup": backup}
 
     # --- marcadores en la línea de tiempo actual
     def record_frame(self, source: Source, seconds: float) -> int:
@@ -386,14 +523,14 @@ class Panel:
         label = lambda text, **extra: ui.Label(dict({"Text": text, "WordWrap": True}, **extra))
         win = self.dispatcher.AddWindow(
             {"ID": WINDOW_ID, "WindowTitle": f"Gota Creator Kit ☔ {CURRENT_VERSION}",
-             "Geometry": [120, 120, 460, 860]},
+             "Geometry": [120, 120, 460, 900]},
             ui.VGroup({"Spacing": 6}, [
                 label(f"<b>Gota Creator Kit ☔</b> para DaVinci Resolve · {CURRENT_VERSION}", Weight=0),
                 label("", ID="Update", Weight=0, Hidden=True),
                 ui.Button({"ID": "Download", "Text": "Descargar la actualización", "Weight": 0, "Hidden": True}),
                 label("<b>Quitar silencios</b>", Weight=0),
-                label("Usa el clip seleccionado (o el que está bajo el cursor). "
-                      "Tu línea de tiempo original no se modifica.", Weight=0, MinimumSize=[300, 40]),
+                label("Usa el clip seleccionado (o el que está bajo el cursor).",
+                      Weight=0, MinimumSize=[300, 20]),
                 label("Nivel considerado silencio", Weight=0),
                 ui.HGroup({"Weight": 0}, [
                     ui.ComboBox({"ID": "ThresholdPreset", "Weight": 3}),
@@ -421,6 +558,12 @@ class Panel:
                                "Enabled": False}),
                     ui.Button({"ID": "MarkSilences", "Text": "Marcar silencios", "Enabled": False}),
                 ]),
+                ui.Button({"ID": "RemoveHere", "Text": "Quitar silencios en esta línea de tiempo",
+                           "Weight": 0, "Enabled": False}),
+                label("«En esta línea de tiempo» corta tu clip y recorre todo lo demás (títulos, "
+                      "música) a la izquierda; lo que esté encima de un silencio también se recorta. "
+                      "Antes guarda una copia «… (antes de Gota)».",
+                      Weight=0, MinimumSize=[300, 44], StyleSheet="color: #888888; font-size: 10px;"),
                 label("<b>Mejores momentos (IA)</b>", Weight=0),
                 ui.HGroup({"Weight": 0}, [
                     label("Cuántos"),
@@ -441,7 +584,8 @@ class Panel:
         )
         handlers = {
             "AnalyzeSilences": self.on_analyze_silences, "BuildSilences": self.on_build_silences,
-            "MarkSilences": self.on_mark_silences, "FindMoments": self.on_find_moments,
+            "MarkSilences": self.on_mark_silences, "RemoveHere": self.on_remove_here,
+            "FindMoments": self.on_find_moments,
             "MarkMoments": self.on_mark_moments, "BuildMoments": self.on_build_moments,
             "Cancel": self.on_cancel, "Download": self.on_download,
         }
@@ -475,6 +619,7 @@ class Panel:
         for element in ("AnalyzeSilences", "FindMoments"):
             self.find(element).Enabled = not value
         for element, ready in (("BuildSilences", self.silences), ("MarkSilences", self.silences),
+                               ("RemoveHere", self.silences),
                                ("MarkMoments", self.moments), ("BuildMoments", self.moments)):
             self.find(element).Enabled = bool(ready) and not value
         self.find("Cancel").Enabled = value
@@ -546,8 +691,8 @@ class Panel:
             if count:
                 text = (f"Encontré {count} silencios en «{source.name}»: se quitan "
                         f"{clock(result.get('removedDurationSeconds', 0))} de "
-                        f"{clock(result.get('durationSeconds', 0))}. Ahora crea la línea de tiempo "
-                        f"sin silencios o márcalos.")
+                        f"{clock(result.get('durationSeconds', 0))}. Ahora márcalos, quítalos en esta "
+                        f"línea de tiempo o crea una nueva sin ellos.")
             else:
                 text = (f"No encontré silencios en «{source.name}» "
                         f"({clock(result.get('durationSeconds', 0))} analizados). Prueba "
@@ -594,6 +739,16 @@ class Panel:
         timeline, count = self.bridge.build_timeline(f"{source.name} sin silencios (Gota)", source, ranges)
         self.status(f"Listo: «{timeline.GetName()}» con {count} partes con voz. "
                     "La línea de tiempo original quedó igual.")
+
+    def on_remove_here(self) -> None:
+        source, result = self.silences
+        self.status("Quitando silencios en esta línea de tiempo…")
+        done = self.bridge.remove_in_place(source, kept_ranges(result))
+        self.silences = None   # el clip ya cambió: hay que analizar de nuevo
+        self.busy(False)
+        self.status(f"Listo: quité {done['cuts']} silencios "
+                    f"({clock(done['removedFrames'] / source.timeline_fps)}) y recorrí lo demás. "
+                    f"Tu versión anterior quedó en «{done['backup']}».")
 
     def on_mark_silences(self) -> None:
         source, result = self.silences
