@@ -27,6 +27,19 @@ UPDATE_MANIFEST_URL = (
 WINDOW_ID = "com.xg0ta.gotacreatorkit.resolve"
 SILENCE_MARKER = "gota-silence"
 MOMENT_MARKER = "gota-moment"
+
+# Mismas opciones recomendadas que el panel de Premiere. None = «Valor personalizado».
+SILENCE_PRESETS = {
+    "Threshold": [(-30, "-30 dB (agresivo)"), (-36, "-36 dB"),
+                  (-42, "Automático inteligente (recomendado)"), (-48, "-48 dB"),
+                  (-54, "-54 dB (conservador)"), (-60, "-60 dB (solo silencio claro)"),
+                  (None, "Valor personalizado")],
+    "MinSilence": [(0.25, "0.25 s (cortes rápidos)"), (0.4, "0.40 s (recomendado)"), (0.6, "0.60 s"),
+                   (1.0, "1.00 s"), (1.5, "1.50 s (solo pausas largas)"), (None, "Valor personalizado")],
+    "Padding": [(0.05, "Corta (0.05 s)"), (0.12, "Natural (0.12 s, recomendado)"), (0.2, "Segura (0.20 s)"),
+                (0.3, "Muy segura (0.30 s)"), (None, "Valor personalizado")],
+}
+SILENCE_DEFAULTS = {"Threshold": -42, "MinSilence": 0.4, "Padding": 0.12}
 # Probado en Resolve Studio 21.2: «endFrame» de AppendToTimeline NO se incluye
 # (60..539 deja 479 cuadros), así que se pasa el cuadro siguiente al último.
 END_FRAME_INCLUSIVE = False
@@ -225,14 +238,22 @@ class ResolveBridge:
 
     @staticmethod
     def _source_range(item, clip_fps: float, timeline_fps: float) -> tuple[float, float]:
+        """Segundos DENTRO del archivo (0 = inicio del archivo).
+
+        Ojo: GetSourceStartTime() incluye el código de tiempo de la cámara
+        (DJI: 16:25:03 → 59 103 s). Por eso se usan los cuadros del archivo.
+        Probado en Resolve Studio 21.2: (GetSourceEndFrame - GetSourceStartFrame) / FPS
+        del clip coincide con la duración en la línea de tiempo.
+        """
         try:
-            start = float(item.GetSourceStartTime())
-            end = float(item.GetSourceEndTime())
-            if end > start:
-                return max(0.0, start), end
+            first = float(item.GetSourceStartFrame())
+            last = float(item.GetSourceEndFrame())
+            if last > first and clip_fps > 0:
+                return max(0.0, first / clip_fps), last / clip_fps
         except Exception:  # noqa: BLE001 - Resolve anterior a 19
             pass
-        start = float(item.GetLeftOffset() or 0) / clip_fps
+        # GetLeftOffset va en cuadros de la línea de tiempo.
+        start = float(item.GetLeftOffset() or 0) / timeline_fps
         return start, start + float(item.GetDuration() or 0) / timeline_fps
 
     # --- líneas de tiempo nuevas
@@ -365,7 +386,7 @@ class Panel:
         label = lambda text, **extra: ui.Label(dict({"Text": text, "WordWrap": True}, **extra))
         win = self.dispatcher.AddWindow(
             {"ID": WINDOW_ID, "WindowTitle": f"Gota Creator Kit ☔ {CURRENT_VERSION}",
-             "Geometry": [120, 120, 440, 760]},
+             "Geometry": [120, 120, 460, 860]},
             ui.VGroup({"Spacing": 6}, [
                 label(f"<b>Gota Creator Kit ☔</b> para DaVinci Resolve · {CURRENT_VERSION}", Weight=0),
                 label("", ID="Update", Weight=0, Hidden=True),
@@ -373,19 +394,26 @@ class Panel:
                 label("<b>Quitar silencios</b>", Weight=0),
                 label("Usa el clip seleccionado (o el que está bajo el cursor). "
                       "Tu línea de tiempo original no se modifica.", Weight=0, MinimumSize=[300, 40]),
+                label("Nivel considerado silencio", Weight=0),
                 ui.HGroup({"Weight": 0}, [
-                    label("Umbral (dB)"),
-                    ui.SpinBox({"ID": "Threshold", "Minimum": -80, "Maximum": -10, "Value": -42}),
+                    ui.ComboBox({"ID": "ThresholdPreset", "Weight": 3}),
+                    ui.DoubleSpinBox({"ID": "Threshold", "Weight": 1, "Minimum": -96, "Maximum": 0,
+                                      "SingleStep": 1, "Decimals": 1, "Value": -42, "Suffix": " dB"}),
                 ]),
+                label("Si no estás seguro, deja «Automático inteligente»: el motor se adapta "
+                      "al ruido y al volumen de la voz.", Weight=0, MinimumSize=[300, 30],
+                      StyleSheet="color: #888888; font-size: 10px;"),
+                label("Duración mínima del silencio", Weight=0),
                 ui.HGroup({"Weight": 0}, [
-                    label("Silencio mínimo (s)"),
-                    ui.DoubleSpinBox({"ID": "MinSilence", "Minimum": 0.1, "Maximum": 5,
-                                      "SingleStep": 0.1, "Decimals": 2, "Value": 0.4}),
+                    ui.ComboBox({"ID": "MinSilencePreset", "Weight": 3}),
+                    ui.DoubleSpinBox({"ID": "MinSilence", "Weight": 1, "Minimum": 0.1, "Maximum": 5,
+                                      "SingleStep": 0.05, "Decimals": 2, "Value": 0.4, "Suffix": " s"}),
                 ]),
+                label("Protección de palabras", Weight=0),
                 ui.HGroup({"Weight": 0}, [
-                    label("Margen (s)"),
-                    ui.DoubleSpinBox({"ID": "Padding", "Minimum": 0, "Maximum": 1,
-                                      "SingleStep": 0.02, "Decimals": 2, "Value": 0.12}),
+                    ui.ComboBox({"ID": "PaddingPreset", "Weight": 3}),
+                    ui.DoubleSpinBox({"ID": "Padding", "Weight": 1, "Minimum": 0, "Maximum": 1,
+                                      "SingleStep": 0.02, "Decimals": 2, "Value": 0.12, "Suffix": " s"}),
                 ]),
                 ui.Button({"ID": "AnalyzeSilences", "Text": "Analizar silencios", "Weight": 0}),
                 ui.HGroup({"Weight": 0}, [
@@ -420,7 +448,22 @@ class Panel:
         for element, handler in handlers.items():
             win.On[element].Clicked = self._guard(handler)
         win.On[WINDOW_ID].Close = self.on_close
+        items = win.GetItems()
+        for field, options in SILENCE_PRESETS.items():
+            combo = items[f"{field}Preset"]
+            combo.AddItems([text for _, text in options])
+            values = [value for value, _ in options]
+            combo.CurrentIndex = values.index(SILENCE_DEFAULTS[field])
+            win.On[f"{field}Preset"].CurrentIndexChanged = self._preset_handler(field)
         return win
+
+    def _preset_handler(self, field: str):
+        def changed(event=None) -> None:
+            options = SILENCE_PRESETS[field]
+            index = int(self.find(f"{field}Preset").CurrentIndex)
+            if 0 <= index < len(options) and options[index][0] is not None:
+                self.find(field).Value = options[index][0]
+        return changed
 
     def find(self, element):
         return self.win.Find(element)
@@ -499,10 +542,17 @@ class Panel:
         source = job["source"]
         if job["kind"] == "silences":
             self.silences = (source, result)
-            text = (f"Encontré {result.get('silenceCount', 0)} silencios en «{source.name}» "
-                    f"({clock(result.get('removedDurationSeconds', 0))} de "
-                    f"{clock(result.get('durationSeconds', 0))}). Ahora crea la línea de tiempo "
-                    f"sin silencios o márcalos.")
+            count = int(result.get("silenceCount", 0) or 0)
+            if count:
+                text = (f"Encontré {count} silencios en «{source.name}»: se quitan "
+                        f"{clock(result.get('removedDurationSeconds', 0))} de "
+                        f"{clock(result.get('durationSeconds', 0))}. Ahora crea la línea de tiempo "
+                        f"sin silencios o márcalos.")
+            else:
+                text = (f"No encontré silencios en «{source.name}» "
+                        f"({clock(result.get('durationSeconds', 0))} analizados). Prueba "
+                        "«-36 dB» o «-30 dB (agresivo)» en «Nivel considerado silencio», "
+                        "o una duración mínima más corta.")
         else:
             self.moments = (source, result)
             clips = result.get("clips") or []

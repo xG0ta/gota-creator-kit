@@ -21,8 +21,13 @@ class FakeMediaItem:
 
 
 class FakeItem:
-    def __init__(self, media, start=108000, source=(10.0, 70.0), name="charla.mp4"):
+    # Como una cámara DJI: el archivo empieza en 0, pero su código de tiempo dice 16:25:03,
+    # así que Resolve suma 59 103 s en GetSourceStartTime/GetSourceEndTime.
+    CAMERA_TC_SECONDS = 59103.0
+
+    def __init__(self, media, start=108000, source=(10.0, 70.0), name="charla.mp4", fps=29.97):
         self.media, self.start, self.source, self.name = media, start, source, name
+        self.frames = (round(source[0] * fps), round(source[1] * fps))
 
     def GetMediaPoolItem(self):
         return self.media
@@ -34,10 +39,16 @@ class FakeItem:
         return self.start
 
     def GetSourceStartTime(self):
-        return self.source[0]
+        return self.CAMERA_TC_SECONDS + self.source[0]
 
     def GetSourceEndTime(self):
-        return self.source[1]
+        return self.CAMERA_TC_SECONDS + self.source[1]
+
+    def GetSourceStartFrame(self):
+        return self.frames[0]
+
+    def GetSourceEndFrame(self):
+        return self.frames[1]
 
 
 class FakeTimeline:
@@ -142,7 +153,9 @@ class ResolvePanelTests(unittest.TestCase):
         bridge, _, _, _ = make()
         source = bridge.find_source()
         self.assertEqual(source.path, "/videos/charla.mp4")
-        self.assertEqual((source.source_start, source.source_end), (10.0, 70.0))
+        # Segundos dentro del archivo, no la hora de la cámara.
+        self.assertAlmostEqual(source.source_start, 10.0, delta=0.02)
+        self.assertAlmostEqual(source.source_end, 70.0, delta=0.02)
         self.assertAlmostEqual(source.clip_fps, 29.97)
         self.assertEqual(source.timeline_fps, 30.0)
 
@@ -189,6 +202,23 @@ class ResolvePanelTests(unittest.TestCase):
         # 2 s después del inicio del clip (que empieza en el cuadro 0 de la línea de tiempo) a 30 fps.
         self.assertEqual(timeline.markers[60]["duration"], 30)
         self.assertEqual(timeline.markers[60]["color"], "Red")
+
+    def test_old_resolve_without_source_frames_uses_left_offset_in_timeline_frames(self):
+        class OldItem:
+            def GetLeftOffset(self):
+                return 300  # cuadros de la línea de tiempo (30 fps) = 10 s
+
+            def GetDuration(self):
+                return 1800
+
+        start, end = panel.ResolveBridge._source_range(OldItem(), 29.97, 30.0)
+        self.assertEqual((start, end), (10.0, 70.0))
+
+    def test_silence_presets_match_premiere_defaults(self):
+        for field, default in panel.SILENCE_DEFAULTS.items():
+            values = [value for value, _ in panel.SILENCE_PRESETS[field]]
+            self.assertIn(default, values)
+            self.assertIsNone(values[-1])
 
     def test_moment_markers_and_titles(self):
         result = {"clips": [{"rank": 1, "startSeconds": 20, "endSeconds": 50, "line1": "EL GANCHO",
