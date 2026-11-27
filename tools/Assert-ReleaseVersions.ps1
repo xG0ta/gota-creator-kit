@@ -8,6 +8,7 @@ $checks = @(
   @{ Name = 'Panel moderno'; Path = (Join-Path $root 'plugin\manifest.json'); Pattern = '"version"\s*:\s*"([^"]+)"' },
   @{ Name = 'JavaScript del panel'; Path = (Join-Path $root 'plugin\main.js'); Pattern = 'CURRENT_VERSION\s*=\s*"([^"]+)"' },
   @{ Name = 'Motor local'; Path = (Join-Path $root 'service\app\main.py'); Pattern = 'APP_VERSION\s*=\s*"([^"]+)"' },
+  @{ Name = 'Panel de DaVinci Resolve'; Path = (Join-Path $root 'service\resolve\Gota Creator Kit.py'); Pattern = 'CURRENT_VERSION\s*=\s*"([^"]+)"' },
   @{ Name = 'Instalador Windows'; Path = (Join-Path $root 'installer\Program.cs'); Pattern = 'PackageVersion\s*=\s*"([^"]+)"' },
   @{ Name = 'Proyecto del instalador Windows'; Path = (Join-Path $root 'installer\AutoFrameInstaller.csproj'); Pattern = '<Version>([^<]+)</Version>' },
   @{ Name = 'Supervisor Windows'; Path = (Join-Path $root 'installer\Supervisor.ps1'); Pattern = 'version=([0-9]+\.[0-9]+\.[0-9]+)' },

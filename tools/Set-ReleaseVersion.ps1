@@ -29,6 +29,7 @@ function Set-VersionInFile {
 Set-VersionInFile (Join-Path $Root 'plugin\manifest.json') '("version"\s*:\s*")\d+\.\d+\.\d+("\s*,)' "`${1}$Version`${2}"
 Set-VersionInFile (Join-Path $Root 'plugin\main.js') '(const CURRENT_VERSION\s*=\s*")\d+\.\d+\.\d+(";)' "`${1}$Version`${2}"
 Set-VersionInFile (Join-Path $Root 'service\app\main.py') '(APP_VERSION\s*=\s*")\d+\.\d+\.\d+(")' "`${1}$Version`${2}"
+Set-VersionInFile (Join-Path $Root 'service\resolve\Gota Creator Kit.py') '(CURRENT_VERSION\s*=\s*")\d+\.\d+\.\d+(")' "`${1}$Version`${2}"
 Set-VersionInFile (Join-Path $Root 'installer\Program.cs') '(PackageVersion\s*=\s*")\d+\.\d+\.\d+(")' "`${1}$Version`${2}"
 Set-VersionInFile (Join-Path $Root 'installer\AutoFrameInstaller.csproj') '(<Version>)\d+\.\d+\.\d+(</Version>)' "`${1}$Version`${2}"
 Set-VersionInFile (Join-Path $Root 'installer\AutoFrameInstaller.csproj') '(EmbeddedResource Include="payload-)\d+\.\d+\.\d+(-clean\.zip")' "`${1}$Version`${2}"

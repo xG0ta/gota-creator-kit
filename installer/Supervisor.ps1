@@ -17,7 +17,7 @@ $serviceProcess = $null
 try {
 while ($true) {
     $premiere = Get-Process -ErrorAction SilentlyContinue |
-        Where-Object { $_.ProcessName -like "*Premiere*" }
+        Where-Object { $_.ProcessName -like "*Premiere*" -or $_.ProcessName -eq "Resolve" }
 
     if ($premiere -and (-not $serviceProcess -or $serviceProcess.HasExited)) {
         if (Test-Path -LiteralPath $pythonw) {

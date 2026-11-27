@@ -451,7 +451,9 @@ internal static class Program
                 bool premiereOpen = Process.GetProcesses()
                     .Any(process =>
                     {
-                        try { return process.ProcessName.Contains("Premiere", StringComparison.OrdinalIgnoreCase); }
+                        // DaVinci Resolve (Resolve.exe) también usa el motor desde el menú Scripts.
+                        try { return process.ProcessName.Contains("Premiere", StringComparison.OrdinalIgnoreCase) ||
+                                     process.ProcessName.Equals("Resolve", StringComparison.OrdinalIgnoreCase); }
                         catch { return false; }
                     });
                 if (premiereOpen && (service is null || service.HasExited))

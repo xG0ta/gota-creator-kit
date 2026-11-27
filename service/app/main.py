@@ -43,6 +43,7 @@ from service_v2.detector import analyze_identities
 from service_v2.editorial import EditorialFrame, PROFILES, build_shot_plan
 from service.silence import analyze_silences
 from service import highlights as highlight_engine
+from service.resolve_scripts import install_resolve_script
 from service.captions import build_caption_png as render_caption_png
 from service.caption_motion import entrance_name, line_clip
 from service.licensing import LicenseError, default_store
@@ -163,6 +164,12 @@ def record_silence_engine_start() -> None:
         version=APP_VERSION,
         platform=os.name,
     )
+    # El panel de DaVinci Resolve se instala y actualiza junto con el motor.
+    try:
+        resolve_state = install_resolve_script()
+    except OSError as error:
+        resolve_state = f"error: {error}"
+    write_silence_diagnostic("resolve_script", state=resolve_state)
 
 
 class AnalyzeV2Request(BaseModel):

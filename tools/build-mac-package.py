@@ -27,6 +27,7 @@ VERSION_MARKERS = [
     ("plugin/manifest.json", r'("version"\s*:\s*")\d+\.\d+\.\d+("\s*,)'),
     ("plugin/main.js", r'(const CURRENT_VERSION\s*=\s*")\d+\.\d+\.\d+(";)'),
     ("service/app/main.py", r'(APP_VERSION\s*=\s*")\d+\.\d+\.\d+(")'),
+    ("service/resolve/Gota Creator Kit.py", r'(CURRENT_VERSION\s*=\s*")\d+\.\d+\.\d+(")'),
     ("installer/Program.cs", r'(PackageVersion\s*=\s*")\d+\.\d+\.\d+(")'),
     ("installer/AutoFrameInstaller.csproj", r"(<Version>)\d+\.\d+\.\d+(</Version>)"),
     ("installer/AutoFrameInstaller.csproj", r'(EmbeddedResource Include="payload-)\d+\.\d+\.\d+(-clean\.zip")'),
