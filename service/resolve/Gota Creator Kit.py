@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 
-CURRENT_VERSION = "3.3.15"
+CURRENT_VERSION = "3.3.16"
 SERVICE_URL = "http://127.0.0.1:8765"
 UPDATE_MANIFEST_URL = (
     "https://api.github.com/repos/xG0ta/gota-creator-kit/contents/latest.json?ref=main"

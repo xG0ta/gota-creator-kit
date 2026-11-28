@@ -85,7 +85,7 @@ ditto "$PAYLOAD_DIR/service_v2" "$INSTALL_DIR/service_v2"
 cp "$PAYLOAD_DIR/Supervisor.sh" "$INSTALL_DIR/Supervisor.sh"
 cp "$PAYLOAD_DIR/Gota Creator Kit.ccx" "$INSTALL_DIR/Gota Creator Kit.ccx"
 chmod +x "$INSTALL_DIR/Supervisor.sh"
-echo "3.3.15" > "$INSTALL_DIR/installed-engine-version.txt"
+echo "3.3.16" > "$INSTALL_DIR/installed-engine-version.txt"
 # El archivo existe desde la instalación. El motor irá agregando los eventos
 # de análisis y de edición, sin obligar al usuario a buscar dentro del ZIP.
 touch "$INSTALL_DIR/silence-diagnostics.log"
@@ -159,8 +159,10 @@ launchctl kickstart -k "gui/$UID/com.xg0ta.gotacreatorkit" 2>/dev/null || true
 # No damos la instalación por terminada hasta que el motor local responda.
 # Así se detecta aquí cualquier problema de Python o dependencias, en lugar
 # de mostrar después un error genérico de conexión dentro de Premiere.
+# La primera vez el motor tarda ~40 s en arrancar (prepara Python), así que se espera hasta 2 min.
 SERVICE_READY=0
-for attempt in $(seq 1 30); do
+echo "Esperando a que arranque el motor local (la primera vez puede tardar hasta 2 minutos)…"
+for attempt in $(seq 1 120); do
   if /usr/bin/curl --silent --fail --max-time 2 "http://127.0.0.1:8765/health" \
     | /usr/bin/grep -q '"status":"ok"'; then
     SERVICE_READY=1
