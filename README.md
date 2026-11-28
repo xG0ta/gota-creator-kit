@@ -4,14 +4,14 @@ Herramientas para Adobe Premiere Pro: reencuadre automático, edición de silenc
 
 > Este repositorio muestra únicamente la versión actual para evitar confusiones. Las versiones anteriores están en los Releases de GitHub y no se recomiendan para instalaciones nuevas.
 
-## Descarga correcta — versión 3.3.15
+## Descarga correcta — versión 3.3.16
 
 | Tu computadora | Descarga esto | Importante |
 | --- | --- | --- |
-| **Windows** | [Instalador completo para Windows — GotaCreatorKit-3.3.15-Windows.exe](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.15/GotaCreatorKit-3.3.15-Windows.exe) | Recomendado. Instala el panel y el motor local. También elimina copias UXP antiguas antes de instalar. |
-| **Premiere 2026 sin Creative Cloud** | [ZIP completo: EXE + CCX — GotaCreatorKit-3.3.15-Premiere-2026-sin-Creative-Cloud.zip](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.15/GotaCreatorKit-3.3.15-Premiere-2026-sin-Creative-Cloud.zip) | Ejecuta primero el EXE y luego instala el CCX con un gestor compatible. Así también queda instalado el motor local. |
-| **macOS** | [Instalador completo para macOS — GotaCreatorKit-3.3.15-macOS.zip](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.15/GotaCreatorKit-3.3.15-macOS.zip) | Descomprime el ZIP completo y abre **Instalar Gota Creator Kit.app**. |
-| **Premiere Pro 2021–2025.5** | [Gota Creator Kit Legacy 3.3.15 — ZXP](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.15/GotaCreatorKit-Legacy-Premiere-2021-a-2025.5-3.3.15.zxp) | Para Premiere 2024 y anteriores. Instálalo con ZXP Installer. |
+| **Windows** | [Instalador completo para Windows — GotaCreatorKit-3.3.16-Windows.exe](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.16/GotaCreatorKit-3.3.16-Windows.exe) | Recomendado. Instala el panel y el motor local. También elimina copias UXP antiguas antes de instalar. |
+| **Premiere 2026 sin Creative Cloud** | [ZIP completo: EXE + CCX — GotaCreatorKit-3.3.16-Premiere-2026-sin-Creative-Cloud.zip](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.16/GotaCreatorKit-3.3.16-Premiere-2026-sin-Creative-Cloud.zip) | Ejecuta primero el EXE y luego instala el CCX con un gestor compatible. Así también queda instalado el motor local. |
+| **macOS** | [Instalador completo para macOS — GotaCreatorKit-3.3.16-macOS.zip](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.16/GotaCreatorKit-3.3.16-macOS.zip) | Descomprime el ZIP completo y abre **Instalar Gota Creator Kit.app**. |
+| **Premiere Pro 2021–2025.5** | [Gota Creator Kit Legacy 3.3.16 — ZXP](https://github.com/xG0ta/gota-creator-kit/releases/download/v3.3.16/GotaCreatorKit-Legacy-Premiere-2021-a-2025.5-3.3.16.zxp) | Para Premiere 2024 y anteriores. Instálalo con ZXP Installer. |
 
 ## Nuevo: Gota Subtítulos — app sin Premiere
 
@@ -26,6 +26,13 @@ Nuevo: calidad «Máxima» con menos palabras equivocadas, la palabra destacada 
 | **Mac con Apple (M1, M2…)** | [GotaSubtitulos-1.1.3-macOS-AppleSilicon.zip](https://github.com/xG0ta/gota-creator-kit/releases/download/gota-subtitulos-v1.1.3/GotaSubtitulos-1.1.3-macOS-AppleSilicon.zip) |
 
 Cómo abrirla, qué necesita el título con IA (Ollama) y qué hace cada estilo: [notas de Gota Subtítulos 1.1.3](https://github.com/xG0ta/gota-creator-kit/releases/tag/gota-subtitulos-v1.1.3).
+
+## Novedades de 3.3.16
+
+- **DaVinci Resolve:** el mismo instalador agrega el panel en Workspace › Scripts › Gota Creator Kit (reinicia Resolve la primera vez). Usa tu misma licencia.
+- **Quitar silencios en Resolve:** márcalos, quítalos en la misma línea de tiempo (antes guarda una copia «… (antes de Gota)») o crea una línea de tiempo nueva sin ellos. Incluye los niveles recomendados como en Premiere.
+- **Mejores momentos en Resolve:** marcadores verdes y una línea de tiempo por momento.
+- **Instalador de Mac:** ya no dice que el motor «no pudo iniciarse» cuando solo estaba tardando en arrancar la primera vez.
 
 ## Novedades de 3.3.15
 
@@ -94,7 +101,7 @@ Cómo abrirla, qué necesita el título con IA (Ollama) y qué hace cada estilo:
 ### Windows
 
 1. Cierra Premiere Pro.
-2. Ejecuta `GotaCreatorKit-3.3.15-Windows.exe`.
+2. Ejecuta `GotaCreatorKit-3.3.16-Windows.exe`.
 3. Abre Premiere y entra a **Ventana > Plugins de UXP > Gota Creator Kit**.
 
 ### macOS
