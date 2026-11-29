@@ -430,6 +430,154 @@ class ResolveBridge:
             removed += end - start
         return {"cuts": len(cuts), "removedFrames": removed, "backup": backup}
 
+    # --- reels 9:16
+    def _vertical_timeline(self, name: str):
+        timeline = self.media_pool().CreateEmptyTimeline(self._unique_name(name))
+        if not timeline:
+            raise GotaError("Resolve no dejó crear la línea de tiempo nueva.")
+        self.project().SetCurrentTimeline(timeline)
+        ok = all(timeline.SetSetting(key, value) for key, value in (
+            ("useCustomSettings", "1"),
+            ("timelineResolutionWidth", str(REEL_W)),
+            ("timelineResolutionHeight", str(REEL_H)),
+        ))
+        _safe_call(timeline, "SetSetting", "timelineInputResMismatchBehavior", "scaleToFit")
+        if not ok or str(timeline.GetSetting("timelineResolutionHeight")) != str(REEL_H):
+            raise GotaError("Resolve no dejó poner la línea de tiempo en 1080×1920. "
+                            f"Se creó «{timeline.GetName()}» pero quedó horizontal.")
+        while int(timeline.GetTrackCount("video") or 0) < 2:
+            if not timeline.AddTrack("video"):
+                break
+        return timeline
+
+    def _source_size(self, source: Source, result: dict) -> tuple[float, float]:
+        width, height = float(result.get("sourceWidth") or 0), float(result.get("sourceHeight") or 0)
+        if width <= 0 or height <= 0:
+            text = str(source.media_item.GetClipProperty("Resolution") or "")
+            match = re.match(r"\s*(\d+)\s*x\s*(\d+)", text)
+            width, height = (float(match.group(1)), float(match.group(2))) if match else (1920.0, 1080.0)
+        return width, height
+
+    @staticmethod
+    def _apply_transform(item, move: dict) -> bool:
+        values = {
+            "ZoomX": move["zoom"], "ZoomY": move["zoom"],
+            "Pan": RESOLVE_PAN_PER_PIXEL * move["panX"], "Tilt": RESOLVE_TILT_PER_PIXEL * move["panY"],
+            "CropTop": move["cropTop"], "CropBottom": move["cropBottom"],
+        }
+        done = True
+        for key, value in values.items():
+            if key.startswith("Crop") and not value:
+                continue
+            done = bool(item.SetProperty(key, float(value))) and done
+        return done
+
+    @staticmethod
+    def _fusion_follow(item, keys: list[tuple[float, dict]], piece_start: float, piece_end: float,
+                       src_w: float, src_h: float) -> bool:
+        """Seguimiento suave: el acercamiento (fijo) va en el Inspector y el paneo, animado,
+        en un nodo Transform de Fusion (el Inspector no deja animar por la API).
+        Probado en Resolve Studio 21.2 (render real):
+        - Con comp.Lock() los cuadros clave (y hasta un tamaño fijo) NO salen en el render
+          aunque GetInput los reporte: no se usa Lock.
+        - La salida de Fusion es la imagen del archivo ajustada a la línea de tiempo; el
+          Inspector se aplica DESPUÉS, por eso el acercamiento va ahí y llena el 1080×1920.
+        - Center de Fusion va en fracciones del archivo, con Y hacia arriba.
+        - La composición cuenta en cuadros DEL ARCHIVO desde 0 (se calcula con su rango)."""
+        moves = [(seconds, reel_transform(crop, src_w, src_h)) for seconds, crop in keys]
+        if not moves:
+            return False
+        zoom = max(move["zoom"] for _, move in moves)
+        comp = _safe_call(item, "AddFusionComp")
+        if not comp:
+            return False
+        media_in = comp.FindTool("MediaIn1")
+        media_out = comp.FindTool("MediaOut1")
+        if not media_in or not media_out:
+            return False
+        transform = comp.AddTool("Transform", 1, 0)
+        if not transform:
+            return False
+        transform.ConnectInput("Input", media_in)
+        media_out.ConnectInput("Input", transform)
+        attrs = comp.GetAttrs() or {}
+        first = float(attrs.get("COMPN_RenderStart", 0) or 0)
+        last = float(attrs.get("COMPN_RenderEnd", first) or first)
+        per_second = (last - first + 1) / max(1e-6, piece_end - piece_start)
+        fit = min(REEL_W / src_w, REEL_H / src_h)
+        image_w, image_h = src_w * fit * zoom, src_h * fit * zoom
+        transform.AddModifier("Center", "XYPath")
+        for seconds, move in moves:
+            frame = first + round((seconds - piece_start) * per_second)
+            transform.SetInput("Center", [0.5 + move["panX"] / image_w,
+                                          0.5 - move["panY"] / image_h], frame)
+        done = True
+        for key in ("ZoomX", "ZoomY"):
+            done = bool(item.SetProperty(key, float(zoom))) and done
+        return done
+
+    def build_reel(self, name: str, source: Source, start: float, end: float,
+                   pieces: list[dict], result: dict) -> dict:
+        """Línea de tiempo 1080×1920 nueva con el momento; la original no se toca."""
+        timeline = self._vertical_timeline(name)
+        media_pool = self.media_pool()
+        fps = parse_fps(timeline.GetSetting("timelineFrameRate"), source.timeline_fps)
+        base = int(timeline.GetStartFrame() or 0)
+        src_w, src_h = self._source_size(source, result)
+        ratio = source.clip_fps / fps
+
+        def record(seconds: float) -> int:
+            return base + int(round((seconds - start) * fps))
+
+        def place(seconds_a: float, seconds_b: float, track: int, media_type: int):
+            a, b = record(seconds_a), record(seconds_b)
+            if b <= a:
+                return None
+            first = start * source.clip_fps
+            placed = media_pool.AppendToTimeline([{
+                "mediaPoolItem": source.media_item,
+                "startFrame": first + (a - base) * ratio, "endFrame": first + (b - base) * ratio,
+                "mediaType": media_type, "trackIndex": track, "recordFrame": a,
+            }]) or []
+            return placed[0] if placed else None
+
+        if not place(start, end, 1, 2):
+            raise GotaError(f"Resolve no colocó el audio en «{timeline.GetName()}».")
+        tracks: dict[int, list] = {1: [], 2: []}
+        problems, smooth_failed = 0, 0
+        for piece in pieces:
+            if piece["mode"] == "split":
+                for track, crop, slot in zip((1, 2), piece["crops"], split_slots()):
+                    item = place(piece["start"], piece["end"], track, 1)
+                    if not item:
+                        problems += 1
+                        continue
+                    tracks[track].append(item)
+                    problems += not self._apply_transform(item, reel_transform(crop, src_w, src_h, slot))
+                continue
+            item = place(piece["start"], piece["end"], 1, 1)
+            if not item:
+                problems += 1
+                continue
+            tracks[1].append(item)
+            if piece["mode"] == "smooth":
+                if self._fusion_follow(item, piece["keys"], piece["start"], piece["end"], src_w, src_h):
+                    continue
+                smooth_failed += 1
+                crop = median_crop([crop for _, crop in piece["keys"]])
+            else:
+                crop = piece["crop"]
+            problems += not self._apply_transform(item, reel_transform(crop, src_w, src_h))
+        # Con cuadros fraccionarios del archivo Resolve deja huecos de 1 cuadro: se cierran.
+        for items in tracks.values():
+            items.sort(key=lambda it: int(it.GetStart()))
+            for before, after in zip(items, items[1:]):
+                gap = int(after.GetStart()) - int(before.GetEnd())
+                if 0 < gap <= 2:
+                    before.SetRightOffset(float(before.GetRightOffset()) - gap, False, False)
+        return {"name": timeline.GetName(), "pieces": len(pieces), "problems": problems,
+                "smoothFailed": smooth_failed}
+
     # --- marcadores en la línea de tiempo actual
     def record_frame(self, source: Source, seconds: float) -> int:
         """Cuadro (desde el inicio de la línea de tiempo) que corresponde a un segundo del archivo."""
@@ -502,6 +650,225 @@ def safe_name(text: str, limit: int = 60) -> str:
     return " ".join(text.split())[:limit].strip() or "Momento"
 
 
+# ------------------------------------------------------------ reels 9:16
+# Mismas cuentas que el reencuadre de Premiere (plugin/main.js: calculateMotion).
+REEL_W, REEL_H = 1080, 1920
+SPLIT_SEPARATOR_HALF = 8          # px: línea negra entre arriba y abajo
+REEL_FOLLOW = [("cuts", "Por cortes (recomendado)"), ("smooth", "Seguimiento suave")]
+REEL_PEOPLE = [("keep", "Quedarse con quien ya hablaba"),
+               ("split", "Pantalla dividida (arriba y abajo)")]
+FULL_CROP = {"centerX": 0.5, "centerY": 0.5, "width": 1.0, "height": 1.0}
+MIN_PIECE_SECONDS = 0.3
+# Medido en Resolve Studio 21.2 con línea de tiempo 1080×1920 (igual con proyecto 1080p o
+# 4K, y con video 1080p o 720p): el video se ajusta a lo ancho; el zoom es alrededor del
+# centro; «Pan» +1 mueve la imagen 1 px a la derecha (sin multiplicar por el zoom);
+# «Tilt» +1 la SUBE solo 0.3164 px (= (1080/1920)²); CropTop/CropBottom van en píxeles
+# de la línea de tiempo de la imagen ajustada, antes del zoom.
+RESOLVE_PAN_PER_PIXEL = 1.0
+RESOLVE_TILT_PER_PIXEL = -1.0 / 0.31640625
+
+
+def reel_request(source_path: str, start: float, end: float, people: str) -> dict:
+    """Cuerpo de POST /v2/jobs para un momento."""
+    return {
+        "mediaPath": source_path, "sampleFps": 4.0, "sensitivity": "balanced", "framing": 1.2,
+        # reels_fast nunca divide la pantalla; podcast_dynamic divide si hablan a la vez.
+        "profile": "podcast_dynamic" if people == "split" else "reels_fast",
+        "peopleMode": "auto" if people == "split" else "single",
+        "startSeconds": max(0.0, start), "endSeconds": end,
+    }
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
+
+
+def median_crop(frames: list[dict]) -> dict:
+    return {key: _median([float(f[key]) for f in frames])
+            for key in ("centerX", "centerY", "width", "height")}
+
+
+def reel_transform(crop: dict, src_w: float, src_h: float,
+                   slot: tuple[float, float] = (0, REEL_H)) -> dict:
+    """Zoom y desplazamiento para que «crop» (rectángulo normalizado del archivo) llene
+    «slot» (franja vertical de la línea de tiempo 1080×1920, en píxeles desde arriba).
+
+    Supone que Resolve primero ajusta el video entero a lo ancho (escala «ajustar»), como
+    Premiere. Devuelve zoom (1 = ajustado), panX/panY en píxeles de la línea de tiempo
+    (centro de la imagen respecto al centro de la pantalla; Y hacia ABAJO) y cuánto hay
+    que recortar arriba/abajo, en píxeles de la imagen ajustada antes del zoom.
+    """
+    fit = min(REEL_W / src_w, REEL_H / src_h)
+    fitted_w, fitted_h = src_w * fit, src_h * fit
+    top, bottom = slot
+    slot_h = bottom - top
+    width = min(1.0, max(0.05, float(crop["width"])))
+    height = min(1.0, max(0.05, float(crop["height"])))
+    zoom = max(REEL_W / (width * fitted_w), slot_h / (height * fitted_h),
+               REEL_W / fitted_w, slot_h / fitted_h)
+    image_w, image_h = fitted_w * zoom, fitted_h * zoom
+    pan_x = (0.5 - float(crop["centerX"])) * image_w
+    pan_x = max(-(image_w - REEL_W) / 2, min((image_w - REEL_W) / 2, pan_x))
+    pan_y = (top + bottom) / 2 + (0.5 - float(crop["centerY"])) * image_h - REEL_H / 2
+    # La imagen debe tapar toda su franja.
+    pan_y = max(bottom - REEL_H / 2 - image_h / 2, min(top - REEL_H / 2 + image_h / 2, pan_y))
+    image_top = REEL_H / 2 + pan_y - image_h / 2
+    image_bottom = image_top + image_h
+    return {
+        "zoom": zoom, "panX": pan_x, "panY": pan_y,
+        "cropTop": max(0.0, (top - image_top) / zoom) if top > 0 else 0.0,
+        "cropBottom": max(0.0, (image_bottom - bottom) / zoom) if bottom < REEL_H else 0.0,
+    }
+
+
+def split_slots() -> list[tuple[float, float]]:
+    half = REEL_H / 2
+    return [(0, half - SPLIT_SEPARATOR_HALF), (half + SPLIT_SEPARATOR_HALF, REEL_H)]
+
+
+def _in_range(frames: list[dict], start: float, end: float) -> list[dict]:
+    return [f for f in frames if start <= float(f["timeSeconds"]) < end]
+
+
+def _subject_frames(keyframes: list[dict], start: float, end: float, subject) -> list[dict]:
+    inside = _in_range(keyframes, start, end)
+    own = [f for f in inside if subject is not None and f.get("subjectId") == subject]
+    if own or inside:
+        return own or inside
+    if not keyframes:
+        return []
+    middle = (start + end) / 2
+    return [min(keyframes, key=lambda f: abs(float(f["timeSeconds"]) - middle))]
+
+
+def _split_crops(layout: list[dict], start: float, end: float):
+    pairs = [f["subjects"][:2] for f in _in_range(layout, start, end)
+             if len(f.get("subjects") or []) >= 2]
+    if not pairs:
+        return None
+    return [median_crop([pair[0] for pair in pairs]), median_crop([pair[1] for pair in pairs])]
+
+
+def _contiguous_shots(result: dict, start: float, end: float) -> list[dict]:
+    shots = sorted((s for s in result.get("shots") or []
+                    if float(s["endSeconds"]) > start and float(s["startSeconds"]) < end),
+                   key=lambda s: float(s["startSeconds"]))
+    if not shots:
+        return [{"start": start, "end": end, "mode": "single", "subjectId": None}]
+    plan = []
+    for index, shot in enumerate(shots):
+        plan.append({
+            "start": start if index == 0 else float(shot["startSeconds"]),
+            "end": end if index == len(shots) - 1 else float(shots[index + 1]["startSeconds"]),
+            "mode": shot.get("mode") or "single", "subjectId": shot.get("subjectId"),
+        })
+    return [shot for shot in plan if shot["end"] > shot["start"]]
+
+
+def _cut_subpieces(frames: list[dict], start: float, end: float) -> list[tuple[float, float, list]]:
+    """Dentro de una toma, corta de nuevo si la cara se movió mucho (como Premiere:
+    0.20 a lo ancho o 0.16 a lo alto, con al menos 0.75 s entre cortes)."""
+    pieces, current, ref, since = [], [], None, start
+    for frame in sorted(frames, key=lambda f: float(f["timeSeconds"])):
+        time_ = float(frame["timeSeconds"])
+        if ref is not None and time_ - since >= 0.75 and (
+                abs(float(frame["centerX"]) - float(ref["centerX"])) > 0.20
+                or abs(float(frame["centerY"]) - float(ref["centerY"])) > 0.16):
+            pieces.append((since, time_, current))
+            current, since = [], time_
+        if not current:
+            ref = frame
+        current.append(frame)
+    pieces.append((since, end, current or frames))
+    return pieces
+
+
+def _same_framing(a: dict, b: dict) -> bool:
+    return all(abs(float(a[k]) - float(b[k])) < 0.02 for k in ("centerX", "centerY", "width", "height"))
+
+
+def _smooth_keys(frames: list[dict], start: float, end: float) -> list[tuple[float, dict]]:
+    """Promedio móvil (~1.25 s) de las caras y un punto cada 0.5 s; el zoom queda fijo
+    para que no «respire»."""
+    frames = sorted(frames, key=lambda f: float(f["timeSeconds"]))
+    if not frames:
+        return [(start, dict(FULL_CROP)), (end, dict(FULL_CROP))]
+    size = {"width": _median([float(f["width"]) for f in frames]),
+            "height": _median([float(f["height"]) for f in frames])}
+    keys, next_time = [], start
+    for index, frame in enumerate(frames):
+        time_ = float(frame["timeSeconds"])
+        if time_ < next_time and index != len(frames) - 1:
+            continue
+        window = frames[max(0, index - 2): index + 3]
+        keys.append((max(start, min(end, time_)), dict(
+            size, centerX=sum(float(f["centerX"]) for f in window) / len(window),
+            centerY=sum(float(f["centerY"]) for f in window) / len(window))))
+        next_time = time_ + 0.5
+    if keys[0][0] > start:
+        keys.insert(0, (start, dict(keys[0][1])))
+    if keys[-1][0] < end:
+        keys.append((end, dict(keys[-1][1])))
+    return keys
+
+
+def reel_pieces(result: dict, start: float, end: float, follow: str = "cuts",
+                people: str = "keep") -> list[dict]:
+    """Convierte el análisis de caras de un momento en las partes del reel (segundos del archivo).
+
+    Cada parte: {"start", "end", "mode"} y
+      - "single": "crop" fijo (encuadre por cortes);
+      - "smooth": "keys" [(segundo, crop)] para seguir suave a quien habla;
+      - "split":  "crops" [arriba, abajo] con dos personas a la vez.
+    """
+    keyframes = list(result.get("keyframes") or [])
+    layout = list(result.get("layoutFrames") or [])
+    pieces: list[dict] = []
+    for shot in _contiguous_shots(result, start, end):
+        if shot["mode"] == "split" and people == "split":
+            crops = _split_crops(layout, shot["start"], shot["end"])
+            if crops:
+                pieces.append({"start": shot["start"], "end": shot["end"], "mode": "split",
+                               "crops": crops})
+                continue
+        frames = _subject_frames(keyframes, shot["start"], shot["end"], shot["subjectId"])
+        if follow == "smooth":
+            if pieces and pieces[-1]["mode"] == "smooth":
+                pieces[-1]["end"] = shot["end"]
+                pieces[-1]["frames"].extend(frames)
+            else:
+                pieces.append({"start": shot["start"], "end": shot["end"], "mode": "smooth",
+                               "frames": list(frames)})
+            continue
+        for sub_start, sub_end, sub_frames in _cut_subpieces(frames, shot["start"], shot["end"]):
+            crop = median_crop(sub_frames) if sub_frames else dict(FULL_CROP)
+            pieces.append({"start": sub_start, "end": sub_end, "mode": "single", "crop": crop})
+
+    merged: list[dict] = []
+    for piece in pieces:
+        previous = merged[-1] if merged else None
+        if previous and previous["mode"] == piece["mode"] == "single" and \
+                _same_framing(previous["crop"], piece["crop"]):
+            previous["end"] = piece["end"]
+        elif previous and piece["end"] - piece["start"] < MIN_PIECE_SECONDS:
+            previous["end"] = piece["end"]          # demasiado corta: la absorbe la anterior
+            if previous["mode"] == piece["mode"] == "smooth":
+                previous["frames"].extend(piece["frames"])
+        else:
+            merged.append(piece)
+    if len(merged) > 1 and merged[0]["end"] - merged[0]["start"] < MIN_PIECE_SECONDS:
+        merged[1]["start"] = merged[0]["start"]
+        merged.pop(0)
+    for piece in merged:
+        if piece["mode"] == "smooth":
+            frames = piece.pop("frames")
+            piece["keys"] = _smooth_keys(_in_range(frames, piece["start"], piece["end"]) or frames,
+                                         piece["start"], piece["end"])
+    return merged
+
+
 # ------------------------------------------------------------------ ventana
 class Panel:
     POLL_MS = 600
@@ -513,6 +880,7 @@ class Panel:
         self.job = None          # {"id", "kind", "source"}
         self.silences = None     # (Source, result)
         self.moments = None      # (Source, result)
+        self.reels = None        # {"queue", "made", "follow", "people", "source"}
         self.update = None
         self.timer = None
         self.win = self._build()
@@ -523,7 +891,7 @@ class Panel:
         label = lambda text, **extra: ui.Label(dict({"Text": text, "WordWrap": True}, **extra))
         win = self.dispatcher.AddWindow(
             {"ID": WINDOW_ID, "WindowTitle": f"Gota Creator Kit ☔ {CURRENT_VERSION}",
-             "Geometry": [120, 120, 460, 900]},
+             "Geometry": [120, 60, 460, 1040]},
             ui.VGroup({"Spacing": 6}, [
                 label(f"<b>Gota Creator Kit ☔</b> para DaVinci Resolve · {CURRENT_VERSION}", Weight=0),
                 label("", ID="Update", Weight=0, Hidden=True),
@@ -577,6 +945,18 @@ class Panel:
                     ui.Button({"ID": "BuildMoments", "Text": "Una línea de tiempo por momento",
                                "Enabled": False}),
                 ]),
+                label("<b>Reels 9:16 (siguen a quien habla)</b>", Weight=0),
+                label("Encuadre", Weight=0),
+                ui.ComboBox({"ID": "ReelFollow", "Weight": 0}),
+                label("Si hablan dos a la vez", Weight=0),
+                ui.ComboBox({"ID": "ReelPeople", "Weight": 0}),
+                ui.Button({"ID": "MakeReels", "Text": "Hacer reels 9:16 de los momentos",
+                           "Weight": 0, "Enabled": False}),
+                label("Crea una línea de tiempo vertical nueva por momento; la tuya no se toca. "
+                      "«Por cortes» salta de una cara a otra como cambio de cámara; «Seguimiento "
+                      "suave» se desliza (usa Fusion y tarda más en reproducir). Quién habla se "
+                      "decide por el movimiento de la boca.",
+                      Weight=0, MinimumSize=[300, 58], StyleSheet="color: #888888; font-size: 10px;"),
                 ui.Button({"ID": "Cancel", "Text": "Cancelar", "Weight": 0, "Enabled": False}),
                 label("Listo. Selecciona tu video en la línea de tiempo.", ID="Status", Weight=1,
                       Alignment={"AlignTop": True}),
@@ -587,6 +967,7 @@ class Panel:
             "MarkSilences": self.on_mark_silences, "RemoveHere": self.on_remove_here,
             "FindMoments": self.on_find_moments,
             "MarkMoments": self.on_mark_moments, "BuildMoments": self.on_build_moments,
+            "MakeReels": self.on_make_reels,
             "Cancel": self.on_cancel, "Download": self.on_download,
         }
         for element, handler in handlers.items():
@@ -599,7 +980,13 @@ class Panel:
             values = [value for value, _ in options]
             combo.CurrentIndex = values.index(SILENCE_DEFAULTS[field])
             win.On[f"{field}Preset"].CurrentIndexChanged = self._preset_handler(field)
+        items["ReelFollow"].AddItems([text for _, text in REEL_FOLLOW])
+        items["ReelPeople"].AddItems([text for _, text in REEL_PEOPLE])
         return win
+
+    def _choice(self, element: str, options: list[tuple[str, str]]) -> str:
+        index = int(self.find(element).CurrentIndex or 0)
+        return options[index][0] if 0 <= index < len(options) else options[0][0]
 
     def _preset_handler(self, field: str):
         def changed(event=None) -> None:
@@ -620,7 +1007,8 @@ class Panel:
             self.find(element).Enabled = not value
         for element, ready in (("BuildSilences", self.silences), ("MarkSilences", self.silences),
                                ("RemoveHere", self.silences),
-                               ("MarkMoments", self.moments), ("BuildMoments", self.moments)):
+                               ("MarkMoments", self.moments), ("BuildMoments", self.moments),
+                               ("MakeReels", self.moments)):
             self.find(element).Enabled = bool(ready) and not value
         self.find("Cancel").Enabled = value
 
@@ -660,8 +1048,11 @@ class Panel:
             self._finish("Cancelado." if state == "canceled"
                          else f"⚠️ {job.get('error') or 'El análisis falló.'}")
         else:
-            stage = job.get("stage") or ("Analizando el audio…" if self.job["kind"] == "silences"
-                                         else "Trabajando…")
+            if self.job["kind"] == "reel":
+                stage = self._reel_stage()
+            else:
+                stage = job.get("stage") or ("Analizando el audio…" if self.job["kind"] == "silences"
+                                             else "Trabajando…")
             self.status(f"{stage} {int(job.get('progress') or 0)} %")
 
     def _on_timeout(self, event=None) -> None:
@@ -680,11 +1071,15 @@ class Panel:
 
     def _finish(self, text: str) -> None:
         self.job = None
+        self.reels = None
         self.busy(False)
         self.status(text)
 
     def _completed(self, job: dict, result: dict) -> None:
         source = job["source"]
+        if job["kind"] == "reel":
+            self._reel_done(result)
+            return
         if job["kind"] == "silences":
             self.silences = (source, result)
             count = int(result.get("silenceCount", 0) or 0)
@@ -770,7 +1165,65 @@ class Panel:
             made.append(timeline.GetName())
         self.status("Listo, líneas de tiempo nuevas:\n" + "\n".join(made))
 
+    # --- reels 9:16: un análisis de caras por momento, uno tras otro
+    def on_make_reels(self) -> None:
+        source, result = self.moments
+        clips = list(result.get("clips") or [])
+        if not clips:
+            raise GotaError("No hay momentos. Primero «Buscar mejores momentos».")
+        self.reels = {"queue": clips, "total": len(clips), "made": [], "notes": [],
+                      "follow": self._choice("ReelFollow", REEL_FOLLOW),
+                      "people": self._choice("ReelPeople", REEL_PEOPLE), "source": source}
+        self._next_reel()
+
+    def _reel_stage(self) -> str:
+        reels = self.reels or {}
+        number = reels.get("total", 0) - len(reels.get("queue", [])) + 1
+        return f"Reel {number} de {reels.get('total', 0)}: buscando caras y quién habla…"
+
+    def _next_reel(self) -> None:
+        reels = self.reels
+        if not reels["queue"]:
+            self.reels = None
+            lines = ["Listo, reels nuevos (1080×1920):"] + reels["made"] + reels["notes"]
+            self._finish("\n".join(lines))
+            return
+        clip = reels["queue"][0]
+        source = reels["source"]
+        self.status(self._reel_stage())
+        self._start("reel", "/v2/jobs", reel_request(
+            source.path, float(clip["startSeconds"]), float(clip["endSeconds"]), reels["people"]),
+            source)
+
+    def _reel_done(self, result: dict) -> None:
+        reels = self.reels
+        if not reels:
+            self._finish("Listo.")
+            return
+        clip = reels["queue"].pop(0)
+        source = reels["source"]
+        start, end = float(clip["startSeconds"]), float(clip["endSeconds"])
+        pieces = reel_pieces(result, start, end, reels["follow"], reels["people"])
+        name = f"Momento {clip.get('rank')} - {safe_name(moment_title(clip))} (Reel 9:16)"
+        self.job = None
+        try:
+            done = self.bridge.build_reel(name, source, start, end, pieces, result)
+        except GotaError as error:
+            reels["notes"].append(f"⚠️ Momento {clip.get('rank')}: {error}")
+        else:
+            reels["made"].append(f"{done['name']} ({done['pieces']} partes)")
+            if done["smoothFailed"]:
+                reels["notes"].append(f"⚠️ «{done['name']}»: Fusion no aceptó el seguimiento "
+                                      "suave; esas partes quedaron con encuadre fijo.")
+            if done["problems"]:
+                reels["notes"].append(f"⚠️ «{done['name']}»: {done['problems']} partes no "
+                                      "quedaron bien encuadradas; revísalas.")
+        if not result.get("keyframes"):
+            reels["notes"].append(f"⚠️ Momento {clip.get('rank')}: no encontré caras; quedó centrado.")
+        self._guard(self._next_reel)()
+
     def on_cancel(self) -> None:
+        self.reels = None
         if self.job:
             cancel_job(self.job["id"])
             self.status("Cancelando…")

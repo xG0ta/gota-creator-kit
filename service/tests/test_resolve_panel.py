@@ -405,6 +405,294 @@ class InPlaceTests(unittest.TestCase):
         self.assertEqual(timeline.copies, [])  # sin copia: no se tocó nada
 
 
+def kf(t, x, subject, y=0.4, w=0.3, h=0.6):
+    return {"timeSeconds": t, "centerX": x, "centerY": y, "width": w, "height": h,
+            "subjectId": subject, "confidence": 0.9, "mouthActivity": 0.05}
+
+
+def two_people_result(split_shot=False):
+    keyframes = [kf(10 + i * 0.25, 0.3, "a") for i in range(16)]          # 10–14 s: A (izquierda)
+    keyframes += [kf(14 + i * 0.25, 0.7, "b") for i in range(16)]         # 14–18 s: B (derecha)
+    left, right = kf(0, 0.3, "a"), kf(0, 0.7, "b")
+    layout = [{"timeSeconds": 10 + i * 0.25, "mode": "split", "speakerId": "a",
+               "subjects": [left, right]} for i in range(32)]
+    shots = [{"startSeconds": 10.0, "endSeconds": 14.0, "mode": "single", "subjectId": "a"},
+             {"startSeconds": 14.0, "endSeconds": 18.0,
+              "mode": "split" if split_shot else "single", "subjectId": "b"}]
+    return {"sourceWidth": 1920, "sourceHeight": 1080, "keyframes": keyframes,
+            "layoutFrames": layout, "shots": shots}
+
+
+class ReelFramingTests(unittest.TestCase):
+    def test_request_profiles(self):
+        keep = panel.reel_request("/v.mp4", 10, 20, "keep")
+        split = panel.reel_request("/v.mp4", 10, 20, "split")
+        self.assertEqual((keep["profile"], keep["peopleMode"]), ("reels_fast", "single"))
+        self.assertEqual((split["profile"], split["peopleMode"]), ("podcast_dynamic", "auto"))
+        self.assertEqual((keep["startSeconds"], keep["endSeconds"]), (10, 20))
+
+    def test_transform_matches_premiere_and_covers_the_frame(self):
+        # Premiere: escala = max(1080/(w*1080), 1920/(h*607.5)) con video 1920x1080 ajustado.
+        move = panel.reel_transform({"centerX": 0.5, "centerY": 0.5, "width": 0.3, "height": 0.6},
+                                    1920, 1080)
+        self.assertAlmostEqual(move["zoom"], max(1 / 0.3, 1920 / (0.6 * 607.5)))
+        self.assertAlmostEqual(move["panX"], 0)
+        left = panel.reel_transform({"centerX": 0.2, "centerY": 0.5, "width": 0.3, "height": 0.6},
+                                    1920, 1080)
+        self.assertGreater(left["panX"], 0)        # la cara de la izquierda se trae al centro
+        edge = panel.reel_transform({"centerX": 0.0, "centerY": 0.0, "width": 0.3, "height": 0.6},
+                                    1920, 1080)
+        image_w, image_h = 1920 * 0.5625 * edge["zoom"], 1080 * 0.5625 * edge["zoom"]
+        self.assertLessEqual(abs(edge["panX"]), (image_w - 1080) / 2 + 1e-6)   # sin bordes negros
+        self.assertLessEqual(abs(edge["panY"]), (image_h - 1920) / 2 + 1e-6)
+
+    def test_split_slots_crop_to_their_half(self):
+        top, bottom = panel.split_slots()
+        crop = {"centerX": 0.3, "centerY": 0.4, "width": 0.4, "height": 0.7}
+        up = panel.reel_transform(crop, 1920, 1080, top)
+        down = panel.reel_transform(crop, 1920, 1080, bottom)
+        self.assertEqual(up["cropTop"], 0)
+        self.assertGreater(up["cropBottom"], 0)
+        self.assertEqual(down["cropBottom"], 0)
+        self.assertGreater(down["cropTop"], 0)
+        image_h = 1080 * 0.5625 * up["zoom"]
+        visible_bottom = 960 + up["panY"] + image_h / 2 - up["cropBottom"] * up["zoom"]
+        self.assertAlmostEqual(visible_bottom, top[1])
+
+    def test_cuts_jump_between_speakers(self):
+        pieces = panel.reel_pieces(two_people_result(), 10, 18, "cuts", "keep")
+        self.assertEqual([p["mode"] for p in pieces], ["single", "single"])
+        self.assertEqual([(p["start"], p["end"]) for p in pieces], [(10, 14.0), (14.0, 18)])
+        self.assertAlmostEqual(pieces[0]["crop"]["centerX"], 0.3)
+        self.assertAlmostEqual(pieces[1]["crop"]["centerX"], 0.7)
+
+    def test_split_only_when_chosen(self):
+        result = two_people_result(split_shot=True)
+        split = panel.reel_pieces(result, 10, 18, "cuts", "split")
+        self.assertEqual([p["mode"] for p in split], ["single", "split"])
+        self.assertEqual([c["centerX"] for c in split[1]["crops"]], [0.3, 0.7])
+        keep = panel.reel_pieces(result, 10, 18, "cuts", "keep")
+        self.assertEqual([p["mode"] for p in keep], ["single", "single"])
+
+    def test_smooth_is_one_gliding_piece_with_fixed_zoom(self):
+        pieces = panel.reel_pieces(two_people_result(), 10, 18, "smooth", "keep")
+        self.assertEqual(len(pieces), 1)
+        keys = pieces[0]["keys"]
+        self.assertEqual((keys[0][0], keys[-1][0]), (10, 18))
+        xs = [crop["centerX"] for _, crop in keys]
+        self.assertAlmostEqual(xs[0], 0.3)
+        self.assertAlmostEqual(xs[-1], 0.7)
+        self.assertTrue(any(0.3 < x < 0.7 for x in xs))           # pasa por en medio: se desliza
+        self.assertEqual(len({round(crop["width"], 6) for _, crop in keys}), 1)
+
+    def test_no_faces_centers_the_video(self):
+        pieces = panel.reel_pieces({"keyframes": [], "shots": []}, 5, 9, "cuts", "keep")
+        self.assertEqual(len(pieces), 1)
+        self.assertEqual(pieces[0]["crop"], panel.FULL_CROP)
+
+    def test_tiny_pieces_are_absorbed(self):
+        result = two_people_result()
+        result["shots"].insert(1, {"startSeconds": 13.9, "endSeconds": 14.0, "mode": "single",
+                                   "subjectId": "b"})
+        pieces = panel.reel_pieces(result, 10, 18, "cuts", "keep")
+        self.assertTrue(all(p["end"] - p["start"] >= panel.MIN_PIECE_SECONDS for p in pieces))
+        self.assertEqual((pieces[0]["start"], pieces[-1]["end"]), (10, 18))
+
+
+class ReelItem:
+    def __init__(self, info, timeline):
+        self.info, self.timeline = info, timeline
+        self.start = int(info["recordFrame"])
+        length = (float(info["endFrame"]) - float(info["startFrame"])) / timeline.pool.ratio
+        self.end = self.start + int(length)          # Resolve trunca: puede dejar hueco
+        self.right = 0.0
+        self.props = {}
+
+    def GetStart(self, subframe=False):
+        return self.start
+
+    def GetEnd(self, subframe=False):
+        return self.end
+
+    def GetRightOffset(self):
+        return self.right
+
+    def SetRightOffset(self, value, *_):
+        self.end += int(round(self.right - value))
+        self.right = value
+        return True
+
+    def SetProperty(self, key, value):
+        self.props[key] = value
+        return True
+
+    def AddFusionComp(self):
+        return None                                   # como si Fusion no respondiera
+
+
+class ReelTimeline:
+    def __init__(self, name, pool):
+        self.name, self.pool = name, pool
+        self.settings = {"timelineFrameRate": "24", "timelineResolutionWidth": "1920",
+                         "timelineResolutionHeight": "1080"}
+        self.video_tracks = 1
+        self.items = []
+
+    def GetName(self):
+        return self.name
+
+    def SetSetting(self, key, value):
+        self.settings[key] = value
+        return True
+
+    def GetSetting(self, key=None):
+        return self.settings.get(key, "")
+
+    def GetStartFrame(self):
+        return 86400
+
+    def GetTrackCount(self, kind):
+        return self.video_tracks if kind == "video" else 1
+
+    def AddTrack(self, kind, *_):
+        self.video_tracks += 1
+        return True
+
+
+class ReelPool:
+    ratio = 30 / 24
+
+    def __init__(self):
+        self.timelines = []
+
+    def CreateEmptyTimeline(self, name):
+        timeline = ReelTimeline(name, self)
+        self.timelines.append(timeline)
+        return timeline
+
+    def AppendToTimeline(self, infos):
+        timeline = self.timelines[-1]
+        placed = [ReelItem(info, timeline) for info in infos]
+        timeline.items.extend(placed)
+        return placed
+
+
+class ReelProject:
+    def __init__(self, pool):
+        self.pool = pool
+
+    def GetMediaPool(self):
+        return self.pool
+
+    def GetTimelineCount(self):
+        return len(self.pool.timelines)
+
+    def GetTimelineByIndex(self, index):
+        return self.pool.timelines[index - 1]
+
+    def SetCurrentTimeline(self, timeline):
+        return True
+
+
+class ReelResolve:
+    def __init__(self, project):
+        self.project = project
+
+    def GetProjectManager(self):
+        return self
+
+    def GetCurrentProject(self):
+        return self.project
+
+
+class BuildReelTests(unittest.TestCase):
+    def setUp(self):
+        self.pool = ReelPool()
+        self.bridge = panel.ResolveBridge(ReelResolve(ReelProject(self.pool)))
+        media = FakeMediaItem(fps="30")
+        self.source = panel.Source(FakeItem(media), media, "/videos/charla.mp4", 0, 60,
+                                   108000, 30.0, 24.0, 86400)
+
+    def test_vertical_timeline_with_audio_once_and_split_on_two_tracks(self):
+        result = two_people_result(split_shot=True)
+        pieces = panel.reel_pieces(result, 10, 18, "cuts", "split")
+        done = self.bridge.build_reel("Momento 1 - Hola (Reel 9:16)", self.source, 10, 18, pieces, result)
+        timeline = self.pool.timelines[-1]
+        self.assertEqual((timeline.settings["timelineResolutionWidth"],
+                          timeline.settings["timelineResolutionHeight"]), ("1080", "1920"))
+        audio = [i for i in timeline.items if i.info["mediaType"] == 2]
+        video = [i for i in timeline.items if i.info["mediaType"] == 1]
+        self.assertEqual(len(audio), 1)
+        self.assertEqual((audio[0].info["startFrame"], audio[0].info["endFrame"]), (300, 540))
+        self.assertEqual([i.info["trackIndex"] for i in video], [1, 1, 2])
+        self.assertEqual(done["problems"], 0)
+        self.assertGreater(video[1].props["CropBottom"], 0)        # arriba: se recorta abajo
+        self.assertGreater(video[2].props["CropTop"], 0)           # abajo: se recorta arriba
+        self.assertEqual(video[0].end, video[1].start)             # sin huecos de 1 cuadro
+        self.assertEqual(video[1].end, 86400 + 8 * 24)
+
+    def test_smooth_falls_back_to_fixed_framing_when_fusion_fails(self):
+        result = two_people_result()
+        pieces = panel.reel_pieces(result, 10, 18, "smooth", "keep")
+        done = self.bridge.build_reel("Reel", self.source, 10, 18, pieces, result)
+        self.assertEqual(done["smoothFailed"], 1)
+        video = [i for i in self.pool.timelines[-1].items if i.info["mediaType"] == 1]
+        self.assertIn("ZoomX", video[0].props)
+
+
+    def test_smooth_pans_in_fusion_without_lock_and_zooms_in_inspector(self):
+        class Tool:
+            def __init__(self):
+                self.keys, self.links = [], []
+
+            def ConnectInput(self, name, tool):
+                self.links.append(name)
+
+            def AddModifier(self, name, kind):
+                return True
+
+            def SetInput(self, name, value, frame=None):
+                self.keys.append((name, value, frame))
+
+        class Comp:
+            locked = False
+
+            def __init__(self):
+                self.tools = {"MediaIn1": Tool(), "MediaOut1": Tool()}
+
+            def Lock(self):
+                Comp.locked = True
+
+            def FindTool(self, name):
+                return self.tools.get(name)
+
+            def AddTool(self, kind, *_):
+                self.tools["Transform"] = Tool()
+                return self.tools["Transform"]
+
+            def GetAttrs(self):
+                return {"COMPN_RenderStart": 0, "COMPN_RenderEnd": 239}   # 8 s a 30 fps
+
+        comps = []
+        original = ReelItem.AddFusionComp
+        ReelItem.AddFusionComp = lambda item: comps.append(Comp()) or comps[-1]
+        try:
+            result = two_people_result()
+            pieces = panel.reel_pieces(result, 10, 18, "smooth", "keep")
+            done = self.bridge.build_reel("Reel", self.source, 10, 18, pieces, result)
+        finally:
+            ReelItem.AddFusionComp = original
+        self.assertEqual(done["smoothFailed"], 0)
+        self.assertFalse(Comp.locked)                   # con Lock el render ignora los cuadros clave
+        video = [i for i in self.pool.timelines[-1].items if i.info["mediaType"] == 1]
+        self.assertGreater(video[0].props["ZoomX"], 1)
+        self.assertNotIn("Pan", video[0].props)
+        keys = comps[0].tools["Transform"].keys
+        self.assertEqual({k[0] for k in keys}, {"Center"})
+        self.assertEqual((keys[0][2], keys[-1][2]), (0, 240))
+        self.assertGreater(keys[0][1][0], 0.5)          # A (izquierda): la imagen va a la derecha
+        self.assertLess(keys[-1][1][0], 0.5)             # B (derecha): la imagen va a la izquierda
+
 class InstallScriptTests(unittest.TestCase):
     def test_copies_only_when_resolve_exists_and_updates_changes(self):
         with tempfile.TemporaryDirectory() as folder:
