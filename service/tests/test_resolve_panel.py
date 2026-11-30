@@ -715,3 +715,176 @@ class InstallScriptTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CaptionClip:
+    def __init__(self, path):
+        self.props = {"File Path": path, "FPS": "30", "Alpha mode": "None"}
+
+    def GetClipProperty(self, name=None):
+        return self.props.get(name, "")
+
+    def SetClipProperty(self, name, value):
+        self.props[name] = value
+        return True
+
+
+class CaptionFolder:
+    def __init__(self, name, clips=()):
+        self.name, self.clips, self.subs = name, list(clips), []
+
+    def GetName(self):
+        return self.name
+
+    def GetSubFolderList(self):
+        return self.subs
+
+    def GetClipList(self):
+        return self.clips
+
+
+class CaptionTimeline:
+    def __init__(self, audio_items, tracks=("V1",)):
+        self.audio_items = audio_items
+        self.tracks = {index + 1: {"name": name, "items": []} for index, name in enumerate(tracks)}
+        self.deleted = []
+
+    def GetName(self):
+        return "Entrevista"
+
+    def GetUniqueId(self):
+        return "tl-1"
+
+    def GetSetting(self, key):
+        return {"timelineFrameRate": "30", "timelineResolutionWidth": "1080",
+                "timelineResolutionHeight": "1920"}.get(key, "")
+
+    def GetStartFrame(self):
+        return 108000
+
+    def GetTrackCount(self, kind):
+        return len(self.tracks) if kind == "video" else 2
+
+    def GetItemListInTrack(self, kind, index):
+        if kind == "audio":
+            return self.audio_items if index == 2 else []
+        return list(self.tracks[index]["items"])
+
+    def GetTrackName(self, kind, index):
+        return self.tracks[index]["name"]
+
+    def SetTrackName(self, kind, index, name):
+        self.tracks[index]["name"] = name
+        return True
+
+    def AddTrack(self, kind):
+        self.tracks[len(self.tracks) + 1] = {"name": f"V{len(self.tracks) + 1}", "items": []}
+        return True
+
+    def DeleteClips(self, items, ripple):
+        self.deleted.extend(items)
+        for track in self.tracks.values():
+            track["items"] = [item for item in track["items"] if item not in items]
+        return True
+
+
+class CaptionPool:
+    def __init__(self, timeline, existing=()):
+        self.timeline = timeline
+        self.root = CaptionFolder("Master")
+        self.current = self.root
+        self.imported = []
+        self.appended = []
+        if existing:
+            self.root.subs.append(CaptionFolder(panel.CAPTION_FOLDER, [CaptionClip(p) for p in existing]))
+
+    def GetRootFolder(self):
+        return self.root
+
+    def AddSubFolder(self, parent, name):
+        folder = CaptionFolder(name)
+        parent.subs.append(folder)
+        return folder
+
+    def GetCurrentFolder(self):
+        return self.current
+
+    def SetCurrentFolder(self, folder):
+        self.current = folder
+        return True
+
+    def ImportMedia(self, paths):
+        self.imported.extend(paths)
+        clips = [CaptionClip(path) for path in paths]
+        self.current.clips.extend(clips)
+        return list(reversed(clips))   # Resolve no promete el orden
+
+    def AppendToTimeline(self, infos):
+        self.appended.extend(infos)
+        for info in infos:
+            self.timeline.tracks[info["trackIndex"]]["items"].append(info)
+        return [object() for _ in infos]
+
+
+class CaptionTests(unittest.TestCase):
+    def bridge(self, timeline, pool):
+        project = FakeProject(timeline)
+        project.pool = pool
+        return panel.ResolveBridge(FakeResolve(project))
+
+    def test_pieces_come_from_first_audio_track_with_files_in_file_and_timeline_seconds(self):
+        media = FakeMediaItem("/videos/charla.mp4", "30")
+        items = [FakeItem(media, start=108000, source=(10.0, 20.0), fps=30),
+                 FakeItem(media, start=108300, source=(25.0, 31.0), fps=30)]
+        timeline = CaptionTimeline(items)
+        pieces, info = self.bridge(timeline, CaptionPool(timeline)).caption_pieces()
+        self.assertEqual(pieces, [
+            {"mediaPath": "/videos/charla.mp4", "startSeconds": 10.0, "endSeconds": 20.0, "timelineSeconds": 0.0},
+            {"mediaPath": "/videos/charla.mp4", "startSeconds": 25.0, "endSeconds": 31.0, "timelineSeconds": 10.0},
+        ])
+        self.assertEqual((info["width"], info["height"], info["fps"], info["track"]), (1080, 1920, 30.0, "A2"))
+
+    def test_request_uses_premiere_preset_and_timeline_size(self):
+        body = panel.caption_request([{"mediaPath": "a"}], "impact", 82, "es", 5, True, 1080, 1920, 30)
+        self.assertEqual(body["style"]["style"], "impact")
+        self.assertEqual(body["style"]["highlightColor"], "#F5CC38")
+        self.assertEqual((body["style"]["frameWidth"], body["style"]["frameHeight"]), (1080, 1920))
+        self.assertEqual((body["style"]["case"], body["style"]["verticalPosition"], body["maxWords"]),
+                         ("upper", 82, 5))
+        self.assertEqual(panel.caption_request([], "clean", 70, "en", 6, False, 1920, 1080, 25)["style"]["case"],
+                         "original")
+
+    def test_slots_never_overlap(self):
+        lines = [{"startSeconds": 0.0, "durationSeconds": 2.02}, {"startSeconds": 2.0, "durationSeconds": 1.0},
+                 {"startSeconds": 3.0, "durationSeconds": 0.01}]
+        slots = panel.caption_slots(lines, 30)
+        self.assertEqual([(start, length) for _, start, length in slots], [(0, 60), (60, 30)])
+
+    def test_places_each_line_on_its_own_top_track_and_reuses_it(self):
+        timeline = CaptionTimeline([], tracks=("V1", "V2"))
+        pool = CaptionPool(timeline, existing=["/cache/a.mov"])
+        bridge = self.bridge(timeline, pool)
+        lines = [{"movPath": "/cache/a.mov", "startSeconds": 1.0, "durationSeconds": 1.5},
+                 {"movPath": "/cache/b.mov", "startSeconds": 3.0, "durationSeconds": 2.0}]
+        info = {"fps": 30.0, "timelineId": "tl-1", "name": "Entrevista"}
+        done = bridge.place_captions(info, lines)
+        self.assertEqual(done, {"placed": 2, "missing": 0, "track": 3})
+        self.assertEqual(timeline.tracks[3]["name"], panel.CAPTION_TRACK)
+        self.assertEqual(pool.imported, ["/cache/b.mov"])          # a.mov ya estaba
+        self.assertIs(pool.current, pool.root)                      # se regresa a la carpeta de antes
+        self.assertEqual([(i["recordFrame"], i["startFrame"], i["endFrame"], i["mediaType"])
+                          for i in pool.appended], [(108030, 0, 45, 1), (108090, 0, 60, 1)])
+        clip = pool.root.subs[0].clips[0]
+        self.assertEqual(clip.GetClipProperty("Alpha mode"), "Straight")
+        # Otra vez: misma pista, se borran los anteriores, nada nuevo que importar.
+        again = bridge.place_captions(info, lines[:1])
+        self.assertEqual(again["track"], 3)
+        self.assertEqual(len(timeline.deleted), 2)
+        self.assertEqual(len(timeline.tracks[3]["items"]), 1)
+        self.assertEqual(pool.imported, ["/cache/b.mov"])
+
+    def test_refuses_another_timeline(self):
+        timeline = CaptionTimeline([])
+        bridge = self.bridge(timeline, CaptionPool(timeline))
+        with self.assertRaises(panel.GotaError):
+            bridge.place_captions({"fps": 30, "timelineId": "otra", "name": "X"}, [])

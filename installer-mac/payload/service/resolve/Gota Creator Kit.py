@@ -67,6 +67,9 @@ def _request(method: str, path: str, body: dict | None = None, timeout: float = 
             detail = None
         if isinstance(detail, list):
             detail = "; ".join(str(item.get("msg", item)) for item in detail)
+        if error.code == 404 and detail in (None, "Not Found"):
+            raise GotaError("El motor instalado es de una versión anterior y no tiene esta "
+                            "función. Instala la versión más reciente de Gota Creator Kit.")
         raise GotaError(str(detail or f"El motor respondió con el error {error.code}."))
     except (urllib.error.URLError, OSError):
         raise GotaError(
@@ -578,6 +581,114 @@ class ResolveBridge:
         return {"name": timeline.GetName(), "pieces": len(pieces), "problems": problems,
                 "smoothFailed": smooth_failed}
 
+    # --- subtítulos
+    def caption_pieces(self) -> tuple[list[dict], dict]:
+        """Tramos con voz de la línea de tiempo actual: de la primera pista de audio con
+        archivos (si no hay, la pista de video 1). Segundos del archivo y de la línea de tiempo."""
+        timeline = self.timeline()
+        fps = parse_fps(timeline.GetSetting("timelineFrameRate"), 30.0)
+        base = int(timeline.GetStartFrame() or 0)
+        tracks = [("audio", index) for index in range(1, int(timeline.GetTrackCount("audio") or 0) + 1)]
+        tracks.append(("video", 1))
+        for kind, index in tracks:
+            if _safe_call(timeline, "GetIsTrackEnabled", kind, index) is False:
+                continue
+            pieces = []
+            for item in timeline.GetItemListInTrack(kind, index) or []:
+                media_item = item.GetMediaPoolItem() if item else None
+                path = str(media_item.GetClipProperty("File Path") or "").strip() if media_item else ""
+                if not path:
+                    continue
+                clip_fps = parse_fps(media_item.GetClipProperty("FPS"), fps)
+                start, end = self._source_range(item, clip_fps, fps)
+                if end - start <= 0.05:
+                    continue
+                pieces.append({"mediaPath": path, "startSeconds": round(start, 4),
+                               "endSeconds": round(end, 4),
+                               "timelineSeconds": round(max(0, int(item.GetStart()) - base) / fps, 4)})
+            if pieces:
+                width = int(float(timeline.GetSetting("timelineResolutionWidth") or 1920))
+                height = int(float(timeline.GetSetting("timelineResolutionHeight") or 1080))
+                return pieces, {"fps": fps, "width": width, "height": height,
+                                "track": f"{'A' if kind == 'audio' else 'V'}{index}",
+                                "timelineId": str(_safe_call(timeline, "GetUniqueId") or ""),
+                                "name": timeline.GetName()}
+        raise GotaError("Esta línea de tiempo no tiene clips con audio de un archivo. "
+                        "Abre la línea de tiempo con tu video.")
+
+    def _caption_folder(self):
+        media_pool = self.media_pool()
+        root = media_pool.GetRootFolder()
+        for folder in root.GetSubFolderList() or []:
+            if folder.GetName() == CAPTION_FOLDER:
+                return folder
+        return media_pool.AddSubFolder(root, CAPTION_FOLDER) or root
+
+    def _import_captions(self, paths: list[str]) -> dict:
+        """Importa los MOV en la carpeta «Gota Subtítulos» (sin repetir los que ya están)."""
+        media_pool = self.media_pool()
+        folder = self._caption_folder()
+        found = {}
+        for clip in folder.GetClipList() or []:
+            found[str(clip.GetClipProperty("File Path") or "")] = clip
+        missing = [path for path in dict.fromkeys(paths) if path not in found]
+        if missing:
+            current = _safe_call(media_pool, "GetCurrentFolder")
+            media_pool.SetCurrentFolder(folder)
+            try:
+                for clip in media_pool.ImportMedia(missing) or []:
+                    found[str(clip.GetClipProperty("File Path") or "")] = clip
+            finally:
+                if current:
+                    media_pool.SetCurrentFolder(current)
+        for path in paths:
+            clip = found.get(path)
+            if clip and str(clip.GetClipProperty("Alpha mode") or "") in ("", "None"):
+                _safe_call(clip, "SetClipProperty", "Alpha mode", "Straight")
+        return found
+
+    def _caption_track(self, timeline) -> int:
+        """La pista «Subtítulos (Gota)»; si ya existe se vacía, si no se agrega arriba."""
+        for index in range(1, int(timeline.GetTrackCount("video") or 0) + 1):
+            if str(_safe_call(timeline, "GetTrackName", "video", index) or "") == CAPTION_TRACK:
+                items = list(timeline.GetItemListInTrack("video", index) or [])
+                if items and not timeline.DeleteClips(items, False):
+                    raise GotaError("Resolve no dejó quitar los subtítulos anteriores.")
+                return index
+        if not timeline.AddTrack("video"):
+            raise GotaError("Resolve no dejó agregar una pista de video para los subtítulos.")
+        index = int(timeline.GetTrackCount("video"))
+        _safe_call(timeline, "SetTrackName", "video", index, CAPTION_TRACK)
+        return index
+
+    def place_captions(self, info: dict, lines: list[dict]) -> dict:
+        timeline = self.timeline()
+        if info.get("timelineId") and str(_safe_call(timeline, "GetUniqueId") or "") != info["timelineId"]:
+            raise GotaError(f"Cambiaste de línea de tiempo. Vuelve a «{info.get('name')}» y "
+                            "pon los subtítulos de nuevo (ya no tarda: quedó guardado).")
+        fps = parse_fps(timeline.GetSetting("timelineFrameRate"), info["fps"])
+        base = int(timeline.GetStartFrame() or 0)
+        clips = self._import_captions([line["movPath"] for line in lines])
+        track = self._caption_track(timeline)
+        media_pool = self.media_pool()
+        placed, missing = 0, 0
+        for line, start, length in caption_slots(lines, fps):
+            clip = clips.get(line["movPath"])
+            if not clip:
+                missing += 1
+                continue
+            clip_fps = parse_fps(clip.GetClipProperty("FPS"), fps)
+            last = length * clip_fps / fps - (1 if END_FRAME_INCLUSIVE else 0)
+            done = media_pool.AppendToTimeline([{
+                "mediaPoolItem": clip, "startFrame": 0, "endFrame": last,
+                "mediaType": 1, "trackIndex": track, "recordFrame": base + start,
+            }]) or []
+            if done:
+                placed += 1
+            else:
+                missing += 1
+        return {"placed": placed, "missing": missing, "track": track}
+
     # --- marcadores en la línea de tiempo actual
     def record_frame(self, source: Source, seconds: float) -> int:
         """Cuadro (desde el inicio de la línea de tiempo) que corresponde a un segundo del archivo."""
@@ -666,6 +777,54 @@ MIN_PIECE_SECONDS = 0.3
 # de la línea de tiempo de la imagen ajustada, antes del zoom.
 RESOLVE_PAN_PER_PIXEL = 1.0
 RESOLVE_TILT_PER_PIXEL = -1.0 / 0.31640625
+
+
+# --------------------------------------------------------------- subtítulos
+CAPTION_TRACK = "Subtítulos (Gota)"
+CAPTION_FOLDER = "Gota Subtítulos"
+# Mismos estilos rápidos que el panel de Premiere.
+CAPTION_STYLES = [
+    ("pop", "Gota Pop (palabra con brillo)", {
+        "style": "gota-pop", "fontSize": 46, "textColor": "#FFFFFF", "strokeColor": "#072944",
+        "strokeSize": 2, "shadowColor": "#001828", "shadowBlur": 8, "shadowOffset": 2,
+        "glowColor": "#20B7FF"}),
+    ("impact", "Impacto (palabra amarilla)", {
+        "style": "impact", "fontSize": 52, "textColor": "#FFFFFF", "strokeColor": "#161616",
+        "strokeSize": 1, "shadowColor": "#000000", "shadowBlur": 4, "shadowOffset": 2,
+        "highlightColor": "#F5CC38"}),
+    ("clean", "Limpio (sin animar palabras)", {
+        "style": "minimal", "fontSize": 42, "textColor": "#FFFFFF", "strokeColor": "#000000",
+        "strokeSize": 2, "shadowColor": "#000000", "shadowBlur": 5, "shadowOffset": 2}),
+]
+CAPTION_POSITIONS = [(70, "Abajo"), (82, "Muy abajo"), (55, "Al centro")]
+CAPTION_LANGUAGES = [("es", "Español"), ("en", "Inglés"), ("auto", "Detectar solo")]
+
+
+def caption_request(pieces: list[dict], style_key: str, position: int, language: str,
+                    max_words: int, upper: bool, width: int, height: int, fps: float) -> dict:
+    preset = next((values for key, _, values in CAPTION_STYLES if key == style_key), CAPTION_STYLES[0][2])
+    style = dict(preset, font="Arial", case="upper" if upper else "original", alignment="center",
+                 verticalPosition=int(position), frameWidth=int(width), frameHeight=int(height))
+    return {"pieces": pieces, "language": language, "maxWords": int(max_words),
+            "style": style, "fps": float(fps)}
+
+
+def caption_slots(lines: list[dict], fps: float) -> list[tuple[dict, int, int]]:
+    """(línea, cuadro de inicio, cuántos cuadros) sin que una línea pise a la siguiente.
+    Los cuadros van desde el inicio de la línea de tiempo."""
+    ordered = sorted(lines, key=lambda line: float(line["startSeconds"]))
+    slots = []
+    for index, line in enumerate(ordered):
+        start = int(round(float(line["startSeconds"]) * fps))
+        length = int(round(float(line["durationSeconds"]) * fps))
+        if slots:
+            start = max(start, slots[-1][1] + slots[-1][2])
+        if index + 1 < len(ordered):
+            following = int(round(float(ordered[index + 1]["startSeconds"]) * fps))
+            length = min(length, following - start)
+        if length >= 1:
+            slots.append((line, start, length))
+    return slots
 
 
 def reel_request(source_path: str, start: float, end: float, people: str) -> dict:
@@ -891,11 +1050,13 @@ class Panel:
         label = lambda text, **extra: ui.Label(dict({"Text": text, "WordWrap": True}, **extra))
         win = self.dispatcher.AddWindow(
             {"ID": WINDOW_ID, "WindowTitle": f"Gota Creator Kit ☔ {CURRENT_VERSION}",
-             "Geometry": [120, 60, 460, 1040]},
+             "Geometry": [80, 60, 900, 820]},
             ui.VGroup({"Spacing": 6}, [
                 label(f"<b>Gota Creator Kit ☔</b> para DaVinci Resolve · {CURRENT_VERSION}", Weight=0),
                 label("", ID="Update", Weight=0, Hidden=True),
                 ui.Button({"ID": "Download", "Text": "Descargar la actualización", "Weight": 0, "Hidden": True}),
+                ui.HGroup({"Weight": 0, "Spacing": 18}, [
+                ui.VGroup({"Spacing": 6}, [
                 label("<b>Quitar silencios</b>", Weight=0),
                 label("Usa el clip seleccionado (o el que está bajo el cursor).",
                       Weight=0, MinimumSize=[300, 20]),
@@ -945,6 +1106,9 @@ class Panel:
                     ui.Button({"ID": "BuildMoments", "Text": "Una línea de tiempo por momento",
                                "Enabled": False}),
                 ]),
+                ui.VGap(0, 1),
+                ]),
+                ui.VGroup({"Spacing": 6}, [
                 label("<b>Reels 9:16 (siguen a quien habla)</b>", Weight=0),
                 label("Encuadre", Weight=0),
                 ui.ComboBox({"ID": "ReelFollow", "Weight": 0}),
@@ -957,6 +1121,26 @@ class Panel:
                       "suave» se desliza (usa Fusion y tarda más en reproducir). Quién habla se "
                       "decide por el movimiento de la boca.",
                       Weight=0, MinimumSize=[300, 58], StyleSheet="color: #888888; font-size: 10px;"),
+                label("<b>Subtítulos animados</b>", Weight=0),
+                ui.HGroup({"Weight": 0}, [
+                    ui.ComboBox({"ID": "CaptionStyle", "Weight": 3}),
+                    ui.ComboBox({"ID": "CaptionPosition", "Weight": 2}),
+                ]),
+                ui.HGroup({"Weight": 0}, [
+                    label("Palabras por línea"),
+                    ui.SpinBox({"ID": "CaptionWords", "Minimum": 2, "Maximum": 16, "Value": 6}),
+                    ui.ComboBox({"ID": "CaptionLanguage"}),
+                ]),
+                ui.CheckBox({"ID": "CaptionUpper", "Text": "En MAYÚSCULAS", "Checked": True, "Weight": 0}),
+                ui.Button({"ID": "MakeCaptions", "Text": "Poner subtítulos en esta línea de tiempo",
+                           "Weight": 0}),
+                label("Escucha el audio de la línea de tiempo abierta (también un reel) y pone los "
+                      "subtítulos en una pista nueva «Subtítulos (Gota)» arriba de todo. Si la "
+                      "vuelves a usar, reemplaza los anteriores.",
+                      Weight=0, MinimumSize=[300, 44], StyleSheet="color: #888888; font-size: 10px;"),
+                ui.VGap(0, 1),
+                ]),
+                ]),
                 ui.Button({"ID": "Cancel", "Text": "Cancelar", "Weight": 0, "Enabled": False}),
                 label("Listo. Selecciona tu video en la línea de tiempo.", ID="Status", Weight=1,
                       Alignment={"AlignTop": True}),
@@ -967,7 +1151,7 @@ class Panel:
             "MarkSilences": self.on_mark_silences, "RemoveHere": self.on_remove_here,
             "FindMoments": self.on_find_moments,
             "MarkMoments": self.on_mark_moments, "BuildMoments": self.on_build_moments,
-            "MakeReels": self.on_make_reels,
+            "MakeReels": self.on_make_reels, "MakeCaptions": self.on_make_captions,
             "Cancel": self.on_cancel, "Download": self.on_download,
         }
         for element, handler in handlers.items():
@@ -982,6 +1166,9 @@ class Panel:
             win.On[f"{field}Preset"].CurrentIndexChanged = self._preset_handler(field)
         items["ReelFollow"].AddItems([text for _, text in REEL_FOLLOW])
         items["ReelPeople"].AddItems([text for _, text in REEL_PEOPLE])
+        items["CaptionStyle"].AddItems([text for _, text, _ in CAPTION_STYLES])
+        items["CaptionPosition"].AddItems([text for _, text in CAPTION_POSITIONS])
+        items["CaptionLanguage"].AddItems([text for _, text in CAPTION_LANGUAGES])
         return win
 
     def _choice(self, element: str, options: list[tuple[str, str]]) -> str:
@@ -1003,7 +1190,7 @@ class Panel:
         self.find("Status").Text = text
 
     def busy(self, value: bool) -> None:
-        for element in ("AnalyzeSilences", "FindMoments"):
+        for element in ("AnalyzeSilences", "FindMoments", "MakeCaptions"):
             self.find(element).Enabled = not value
         for element, ready in (("BuildSilences", self.silences), ("MarkSilences", self.silences),
                                ("RemoveHere", self.silences),
@@ -1079,6 +1266,9 @@ class Panel:
         source = job["source"]
         if job["kind"] == "reel":
             self._reel_done(result)
+            return
+        if job["kind"] == "captions":
+            self._captions_done(source, result)
             return
         if job["kind"] == "silences":
             self.silences = (source, result)
@@ -1221,6 +1411,34 @@ class Panel:
         if not result.get("keyframes"):
             reels["notes"].append(f"⚠️ Momento {clip.get('rank')}: no encontré caras; quedó centrado.")
         self._guard(self._next_reel)()
+
+    # --- subtítulos
+    def on_make_captions(self) -> None:
+        pieces, info = self.bridge.caption_pieces()
+        style = CAPTION_STYLES[max(0, min(len(CAPTION_STYLES) - 1,
+                                          int(self.find("CaptionStyle").CurrentIndex or 0)))][0]
+        position = self._choice("CaptionPosition", CAPTION_POSITIONS)
+        self.status(f"Escuchando el audio de «{info['name']}» ({info['track']})… La primera vez "
+                    "transcribe todo y puede tardar.")
+        self._start("captions", "/v3/caption-jobs", caption_request(
+            pieces, style, position, self._choice("CaptionLanguage", CAPTION_LANGUAGES),
+            int(self.find("CaptionWords").Value), bool(self.find("CaptionUpper").Checked),
+            info["width"], info["height"], info["fps"]), info)
+
+    def _captions_done(self, info: dict, result: dict) -> None:
+        lines = result.get("lines") or []
+        self.job = None
+        if not lines:
+            self._finish("No escuché palabras en esta línea de tiempo. Revisa que el audio "
+                         "tenga voz y el idioma elegido.")
+            return
+        self.status(f"Colocando {len(lines)} subtítulos…")
+        done = self.bridge.place_captions(info, lines)
+        text = (f"Listo: puse {done['placed']} subtítulos en la pista V{done['track']} "
+                f"«{CAPTION_TRACK}».")
+        if done["missing"]:
+            text += f"\n⚠️ {done['missing']} no se pudieron colocar."
+        self._finish(text)
 
     def on_cancel(self) -> None:
         self.reels = None

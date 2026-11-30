@@ -46,6 +46,7 @@ from service import highlights as highlight_engine
 from service.resolve_scripts import install_resolve_script
 from service.captions import build_caption_png as render_caption_png
 from service.caption_motion import entrance_name, line_clip
+from service import caption_timing
 from service.licensing import LicenseError, default_store
 from service.offline_license import OfflineLicenseError
 from service.hybrid_license import (
@@ -260,6 +261,24 @@ class CaptionMogrtRequest(BaseModel):
 class CaptionClipRequest(BaseModel):
     """Una línea de subtítulo completa: sus imágenes (una por palabra) y el estilo."""
     units: list[dict] = Field(min_length=1, max_length=200)
+    style: dict = Field(default_factory=dict)
+    fps: float = Field(default=30.0, gt=0, le=120)
+
+
+class CaptionPiece(BaseModel):
+    """Un tramo del archivo que quedó en la línea de tiempo y dónde empieza en ella."""
+    mediaPath: str = Field(min_length=1, max_length=4096)
+    startSeconds: float = Field(ge=0)
+    endSeconds: float = Field(gt=0)
+    timelineSeconds: float = Field(default=0, ge=0)
+
+
+class CaptionJobRequest(BaseModel):
+    """Subtítulos de una línea de tiempo de DaVinci Resolve: transcribe y arma un MOV por línea."""
+    pieces: list[CaptionPiece] = Field(min_length=1, max_length=5000)
+    language: str = Field(default="es", min_length=2, max_length=12)
+    model: str = Field(default="large-v3-turbo", pattern="^(tiny|base|small|large-v3-turbo)$")
+    maxWords: int = Field(default=6, ge=2, le=16)
     style: dict = Field(default_factory=dict)
     fps: float = Field(default=30.0, gt=0, le=120)
 
@@ -1221,6 +1240,112 @@ def run_highlight_job(job_id: str, request: HighlightRequest):
             })
 
 
+def _caption_transcript(source: Path, start: float, end: float, request: CaptionJobRequest, progress) -> list[dict]:
+    """Transcripción con el tiempo de cada palabra, guardada para no repetirla."""
+    stat = source.stat()
+    key = hashlib.sha256(json.dumps([
+        str(source), stat.st_size, int(stat.st_mtime), round(start, 2), round(end, 2),
+        request.model, request.language, "words-v1",
+    ]).encode("utf-8")).hexdigest()[:32]
+    folder = preview_cache_dir.parent / "captions-cache"
+    folder.mkdir(parents=True, exist_ok=True)
+    cache = folder / f"{key}.json"
+    if cache.is_file():
+        try:
+            return json.loads(cache.read_text(encoding="utf-8"))["segments"]
+        except (OSError, ValueError, KeyError):
+            pass
+    transcript = transcribe_local_media(
+        TranscribeRequest(mediaPath=str(source), startSeconds=start, endSeconds=end,
+                          language=request.language, model=request.model),
+        progress_callback=progress,
+    )
+    segments = transcript.get("segments", [])
+    try:
+        cache.write_text(json.dumps({"segments": segments}, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return segments
+
+
+def run_caption_job(job_id: str, request: CaptionJobRequest):
+    """Transcribe cada archivo una vez, pasa las palabras a la línea de tiempo y
+    hornea un MOV transparente por línea (como el panel de Premiere)."""
+    import imageio_ffmpeg
+
+    def update(value: float, stage: str):
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if job is None or job.get("cancelRequested"):
+                raise RuntimeError("Subtítulos cancelados por el usuario")
+            job.update({"status": "running", "progress": max(0, min(99, round(value * 100))), "stage": stage})
+
+    try:
+        by_media: dict[str, list[dict]] = {}
+        for piece in request.pieces:
+            by_media.setdefault(piece.mediaPath, []).append(piece.model_dump())
+        segments: list[dict] = []
+        for number, (media_path, pieces) in enumerate(by_media.items()):
+            source = Path(media_path).expanduser().resolve()
+            if not source.is_file():
+                raise ValueError(f"El archivo «{Path(media_path).name}» ya no existe en este equipo.")
+            first = min(piece["startSeconds"] for piece in pieces)
+            last = max(piece["endSeconds"] for piece in pieces)
+            share = 0.6 / len(by_media)
+            update(number * share, "Escuchando el audio (Whisper)…")
+            transcript = _caption_transcript(
+                source, first, last, request,
+                lambda value, base=number * share: update(base + share * value, "Escuchando el audio (Whisper)…"),
+            )
+            segments.extend(caption_timing.to_timeline(transcript, pieces))
+        segments.sort(key=lambda segment: segment["startSeconds"])
+        style = dict(request.style or {})
+        lines = caption_timing.split_lines(segments, request.maxWords)
+        units = caption_timing.build_units(lines, str(style.get("style") or "minimal") != "minimal")
+        groups = caption_timing.group_lines(units)
+        font_path = _caption_font_path(style.get("font"))
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        placed = []
+        for index, group in enumerate(groups):
+            update(0.6 + 0.4 * index / max(1, len(groups)), f"Animando subtítulos: {index + 1} de {len(groups)}…")
+            path, duration = line_clip(
+                group,
+                render=lambda unit: render_caption_png(
+                    str(unit.get("text") or "").strip(), {**style, "highlightIndex": unit.get("highlightIndex", -1)},
+                    preview_cache_dir.parent / "caption-pngs", font_path,
+                ),
+                entrance=entrance_name(style), fps=request.fps, ffmpeg=ffmpeg,
+                cache_dir=preview_cache_dir.parent / "caption-clips", signature={"style": style, "font": font_path},
+            )
+            placed.append({
+                "text": group[0]["text"], "startSeconds": round(float(group[0]["startSeconds"]), 4),
+                "durationSeconds": round(duration, 4), "movPath": str(path),
+            })
+        diagnostic_log = write_silence_diagnostic(
+            "captions_completed", jobId=job_id, lines=len(placed), pieces=len(request.pieces),
+        )
+        with jobs_lock:
+            if job_id in jobs:
+                jobs[job_id].update({
+                    "status": "completed", "progress": 100, "stage": "Listo",
+                    "result": {"lines": placed, "words": sum(len(s.get("words") or []) for s in segments)},
+                    "diagnosticLogPath": diagnostic_log,
+                })
+    except Exception as error:
+        diagnostic_log = write_silence_diagnostic(
+            "captions_failed", jobId=job_id, error=str(error), trace=traceback.format_exc(limit=8),
+        )
+        with jobs_lock:
+            if job_id not in jobs:
+                return
+            canceled = jobs[job_id].get("cancelRequested", False)
+            jobs[job_id].update({
+                "status": "canceled" if canceled else "failed",
+                "error": str(error),
+                "diagnosticLogPath": diagnostic_log,
+            })
+
+
 def run_silence_job(job_id: str, request: SilenceRequest):
     def update_progress(value: float):
         with jobs_lock:
@@ -2059,6 +2184,20 @@ def create_highlight_job(request: HighlightRequest):
             "engine": "highlights-1.0",
         }
     executor.submit(run_highlight_job, job_id, request)
+    return {"jobId": job_id, "status": "queued", "progress": 0}
+
+
+@app.post("/v3/caption-jobs", status_code=202)
+def create_caption_job(request: CaptionJobRequest):
+    if not any(piece.endSeconds > piece.startSeconds for piece in request.pieces):
+        raise HTTPException(status_code=422, detail="La línea de tiempo no tiene audio que subtitular.")
+    cleanup_expired_jobs()
+    job_id = str(uuid4())
+    with jobs_lock:
+        jobs[job_id] = {
+            "status": "queued", "progress": 0, "stage": "En cola", "createdAt": time(), "engine": "captions-1.0",
+        }
+    executor.submit(run_caption_job, job_id, request)
     return {"jobId": job_id, "status": "queued", "progress": 0}
 
 
