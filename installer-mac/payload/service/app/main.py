@@ -55,7 +55,7 @@ from service.hybrid_license import (
     remove_license,
 )
 
-APP_VERSION = "3.3.17"
+APP_VERSION = "3.3.18"
 # Increment this whenever the binary contents of generated caption MOGRTs
 # change.  Including it in the cache key prevents an older cached MOGRT (with
 # the placeholder text) from being reused after an update.

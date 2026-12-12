@@ -1,5 +1,5 @@
 param(
-  [string]$ExpectedVersion = '3.3.17'
+  [string]$ExpectedVersion = '3.3.18'
 )
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
