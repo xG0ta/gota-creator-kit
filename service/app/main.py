@@ -188,7 +188,7 @@ class AnalyzeV2Request(BaseModel):
 class SilenceRequest(BaseModel):
     mediaPath: str = Field(min_length=1)
     thresholdDb: float = Field(default=-42, ge=-96, le=0)
-    minimumSilenceSeconds: float = Field(default=0.4, ge=0.1, le=5)
+    minimumSilenceSeconds: float = Field(default=0.4, ge=0.02, le=5)
     paddingSeconds: float = Field(default=0.12, ge=0, le=1)
     startSeconds: float = Field(default=0, ge=0)
     endSeconds: float = Field(gt=0)

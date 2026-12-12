@@ -269,7 +269,7 @@
     var minimum = Number($('sil-minimum').value);
     var padding = Number($('sil-padding').value);
     if (!(threshold >= -96 && threshold <= 0)) { say('sil-status', 'Escribe un nivel entre -96 y 0 dB.', true); return; }
-    if (!(minimum >= 0.1 && minimum <= 5)) { say('sil-status', 'Escribe una duración entre 0.1 y 5 segundos.', true); return; }
+    if (!(minimum >= 0.02 && minimum <= 5)) { say('sil-status', 'Escribe una duración entre 0.02 y 5 segundos.', true); return; }
     if (!(padding >= 0 && padding <= 1)) { say('sil-status', 'Escribe un margen entre 0 y 1 segundo.', true); return; }
     busy(button, true, 'Analizando…');
     var pieces = [];

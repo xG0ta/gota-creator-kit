@@ -8,10 +8,12 @@ from typing import Callable
 SAMPLE_RATE = 16000
 WINDOW_SECONDS = 0.02
 WINDOW_SAMPLES = round(SAMPLE_RATE * WINDOW_SECONDS)
-# El nivel introducido a mano puede ser muy alto (por ejemplo -10 dB) y haría
-# que una conversación normal parezca silencio. Nunca subimos de este límite:
-# sigue siendo posible ser agresivo, pero no a costa de cortar palabras.
+# -42 dB es «Automático inteligente» en todos los paneles: el motor calcula el
+# nivel. Cualquier otro número lo eligió el usuario y se respeta tal cual.
+AUTO_THRESHOLD_DB = -42.0
+# Límite del modo automático, para no cortar palabras solo por su volumen.
 MAX_SAFE_THRESHOLD_DB = -30.0
+MIN_SILENCE_SECONDS = 0.02
 MIN_EFFECTIVE_THRESHOLD_DB = -72.0
 
 
@@ -23,17 +25,18 @@ def _percentile(values: list[float], ratio: float) -> float:
     return ordered[index]
 
 
-def effective_threshold_for_levels(levels: list[float], threshold_db: float) -> float:
-    """Calcula un umbral adaptado al ruido y a la voz del propio clip.
+def is_automatic(threshold_db: float) -> bool:
+    return abs(float(threshold_db) - AUTO_THRESHOLD_DB) < 0.05
 
-    El valor elegido por el usuario ya no se usa como una frontera absoluta.
-    Funciona como control de agresividad alrededor de -42 dB. Esto permite
-    detectar pausas en una grabación con aire acondicionado a -35 dB sin
-    confundir una voz baja de otro clip con silencio.
+
+def effective_threshold_for_levels(levels: list[float], threshold_db: float) -> float:
+    """Nivel real de corte: el que pidió el usuario o, en automático, uno
+    adaptado al ruido y a la voz del propio clip (detecta pausas con aire
+    acondicionado a -35 dB sin confundir una voz baja con silencio).
     """
-    if not levels:
-        return max(MIN_EFFECTIVE_THRESHOLD_DB, min(float(threshold_db), MAX_SAFE_THRESHOLD_DB))
     requested = max(-96.0, min(float(threshold_db), 0.0))
+    if not is_automatic(requested) or not levels:
+        return requested
     noise_reference = _percentile(levels, 0.18)
     speech_reference = _percentile(levels, 0.82)
     dynamic_range = max(0.0, speech_reference - noise_reference)
@@ -43,27 +46,25 @@ def effective_threshold_for_levels(levels: list[float], threshold_db: float) -> 
     else:
         # En audio casi uniforme es más seguro asumir que hay voz continua.
         adaptive = speech_reference - 9.0
-    aggressiveness = (requested - (-42.0)) * 0.5
-    threshold = adaptive + aggressiveness
     # Siempre dejamos al menos 6 dB de distancia respecto de la voz típica.
-    threshold = min(threshold, speech_reference - 6.0, MAX_SAFE_THRESHOLD_DB)
+    threshold = min(adaptive, speech_reference - 6.0, MAX_SAFE_THRESHOLD_DB)
     return max(MIN_EFFECTIVE_THRESHOLD_DB, threshold)
 
 
-def _smooth_levels(levels: list[float]) -> list[float]:
+def _smooth_levels(levels: list[float], radius: int = 2) -> list[float]:
     """Suavizado robusto: ignora clics y bajadas de una sola ventana."""
-    if not levels:
-        return []
+    if not levels or radius <= 0:
+        return list(levels)
     median_levels = []
     for index in range(len(levels)):
-        left = max(0, index - 2)
-        right = min(len(levels), index + 3)
+        left = max(0, index - radius)
+        right = min(len(levels), index + radius + 1)
         local = sorted(levels[left:right])
         median_levels.append(local[len(local) // 2])
     smoothed = []
     for index in range(len(median_levels)):
-        left = max(0, index - 2)
-        right = min(len(median_levels), index + 3)
+        left = max(0, index - radius)
+        right = min(len(median_levels), index + radius + 1)
         smoothed.append(sum(median_levels[left:right]) / (right - left))
     return smoothed
 
@@ -104,6 +105,7 @@ def intervals_from_levels(
     window_seconds: float = WINDOW_SECONDS,
     minimum_silence: float = 0.4,
     padding: float = 0.12,
+    voice: list[bool] | None = None,
 ) -> list[dict]:
     """Devuelve pausas que son seguras de retirar.
 
@@ -112,15 +114,23 @@ def intervals_from_levels(
     tanto una pausa que queda demasiado corta después de proteger ambos lados
     no se convierte en corte. Esto evita que una caída breve de volumen se
     convierta en muchos microcortes en clips largos.
+
+    ``voice`` (solo automático) dice en qué ventanas hay voz: con música o ruido
+    de fondo también es pausa lo que no tiene voz y suena más bajo que ella.
     """
+    automatic = is_automatic(threshold_db)
     effective_threshold = effective_threshold_for_levels(levels, threshold_db)
-    smoothed_levels = _smooth_levels(levels)
+    requested_minimum = max(MIN_SILENCE_SECONDS, float(minimum_silence))
+    # Suavizar 100 ms borraría las pausas cortas que el usuario pidió a mano.
+    radius = 2 if requested_minimum >= 0.2 else 1 if requested_minimum >= 0.08 else 0
+    smoothed_levels = _smooth_levels(levels, radius)
 
     # Histéresis: entrar en silencio exige caer claramente por debajo del
     # umbral; para volver a voz hay que superarlo con margen. Así no alterna
     # entre voz/silencio en cada ventana cuando el ruido está justo al límite.
-    enter_threshold = effective_threshold - 1.5
-    exit_threshold = effective_threshold + 2.5
+    # Con un nivel elegido a mano el margen es mínimo, para respetar ese número.
+    enter_threshold = effective_threshold - (1.5 if automatic else 0)
+    exit_threshold = effective_threshold + (2.5 if automatic else 1)
     silent = bool(smoothed_levels and smoothed_levels[0] < effective_threshold)
     silence_mask = []
     for level in smoothed_levels:
@@ -130,8 +140,14 @@ def intervals_from_levels(
         elif level <= enter_threshold:
             silent = True
         silence_mask.append(silent)
+    if automatic and voice:
+        quiet = _percentile(levels, 0.82) - 6.0
+        silence_mask = [
+            silent or (not has_voice and level <= quiet)
+            for silent, has_voice, level in zip(silence_mask, voice, smoothed_levels)
+        ]
     silence_mask = _bridge_short_active_islands(
-        silence_mask, max(1, round(0.12 / window_seconds))
+        silence_mask, max(1, round(min(0.12, requested_minimum) / window_seconds))
     )
 
     intervals = []
@@ -140,7 +156,6 @@ def intervals_from_levels(
     # corta, reducimos ese margen de forma simétrica para no convertir el
     # intervalo en uno negativo. La duración mínima se comprueba sobre el
     # intervalo que realmente se va a recortar, no sobre el silencio crudo.
-    requested_minimum = max(0.1, float(minimum_silence))
     for index, is_silent in enumerate(silence_mask + [False]):
         if is_silent and run_start is None:
             run_start = index
@@ -152,7 +167,7 @@ def intervals_from_levels(
             cut_start = raw_start + usable_padding
             cut_end = raw_end - usable_padding
             cut_duration = cut_end - cut_start
-            if cut_duration >= requested_minimum:
+            if cut_duration >= requested_minimum - 1e-6:
                 intervals.append({
                     "startSeconds": round(cut_start, 4),
                     "endSeconds": round(cut_end, 4),
@@ -162,6 +177,30 @@ def intervals_from_levels(
                 })
             run_start = None
     return intervals
+
+
+def voice_windows(samples: array, count: int) -> list[bool] | None:
+    """Ventanas con voz según el detector Silero que trae Whisper; None si no está."""
+    try:
+        import numpy as np
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        options = VadOptions(threshold=0.4, min_speech_duration_ms=60,
+                             min_silence_duration_ms=100, speech_pad_ms=0)
+        voice = [False] * count
+        # Por bloques de 10 min para no llenar la memoria con videos largos.
+        block = SAMPLE_RATE * 600
+        for offset in range(0, len(samples), block):
+            audio = np.frombuffer(samples[offset:offset + block], dtype=np.int16)
+            for part in get_speech_timestamps(audio.astype(np.float32) / 32768.0, options):
+                first = (offset + part["start"]) // WINDOW_SAMPLES
+                last = math.ceil((offset + part["end"]) / WINDOW_SAMPLES)
+                for index in range(first, min(last, count)):
+                    voice[index] = True
+        # Sin nada de voz el detector no sirve de guía: decide solo el volumen.
+        return voice if any(voice) else None
+    except Exception:  # noqa: BLE001 - sin detector se usa solo el volumen
+        return None
 
 
 def invert_intervals(
@@ -222,6 +261,8 @@ def analyze_silences(
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     levels = []
+    automatic = is_automatic(threshold_db)
+    recorded = array("h")
     bytes_per_window = WINDOW_SAMPLES * 2
     pending = b""
     expected_windows = max(1, math.ceil(duration / WINDOW_SECONDS))
@@ -237,8 +278,10 @@ def analyze_silences(
                 samples = array("h")
                 samples.frombytes(window)
                 levels.append(_dbfs(samples))
+                if automatic:
+                    recorded.extend(samples)
             if progress_callback:
-                progress_callback(min(0.98, len(levels) / expected_windows))
+                progress_callback(min(0.9 if automatic else 0.98, len(levels) / expected_windows))
         if pending:
             samples = array("h")
             samples.frombytes(pending[:len(pending) - len(pending) % 2])
@@ -252,12 +295,14 @@ def analyze_silences(
             process.kill()
 
     effective_threshold = effective_threshold_for_levels(levels, threshold_db)
+    voice = voice_windows(recorded, len(levels)) if automatic else None
     silences = intervals_from_levels(
         levels,
         threshold_db,
         start_seconds,
         minimum_silence=minimum_silence,
         padding=padding,
+        voice=voice,
     )
     kept = invert_intervals(silences, start_seconds, end_seconds)
     removed_duration = sum(item["durationSeconds"] for item in silences)
@@ -282,7 +327,9 @@ def analyze_silences(
             "thresholdWasLimited": effective_threshold != threshold_db,
             "noiseReferenceDb": round(_percentile(levels, 0.18), 2),
             "speechReferenceDb": round(_percentile(levels, 0.82), 2),
-            "requestedMinimumSilenceSeconds": max(0.1, float(minimum_silence)),
-            "algorithm": "silence-2.0-adaptive-hysteresis",
+            "requestedMinimumSilenceSeconds": max(MIN_SILENCE_SECONDS, float(minimum_silence)),
+            "automatic": automatic,
+            "voiceDetector": voice is not None,
+            "algorithm": "silence-3.0-exact-or-voice",
         },
     }

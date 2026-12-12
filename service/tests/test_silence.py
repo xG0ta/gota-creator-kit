@@ -29,12 +29,29 @@ class SilenceTests(unittest.TestCase):
         result = intervals_from_levels(levels, -42, 0, 0.1, 0.4, 0.2)
         self.assertEqual(result, [])
 
-    def test_unsafe_manual_threshold_is_limited(self):
-        # -10 dB detectaría gran parte de una conversación. El límite seguro
-        # conserva una voz a -20 dB como voz.
-        levels = [-20] * 20
-        result = intervals_from_levels(levels, -10, 0, 0.1, 0.4, 0)
-        self.assertEqual(result, [])
+    def test_manual_threshold_is_used_as_is(self):
+        # Antes todo lo mayor a -30 dB se convertía en -30 y «no detectaba nada».
+        for value in (-60, -36, -30, -20, -15, -2):
+            self.assertEqual(effective_threshold_for_levels([-23] * 50 + [-13] * 50, value), value)
+        levels = [-13] * 20 + [-23] * 40 + [-13] * 20
+        self.assertEqual(intervals_from_levels(levels, -30, 0, 0.02, 0.4, 0.1), [])
+        self.assertEqual(len(intervals_from_levels(levels, -20, 0, 0.02, 0.4, 0.1)), 1)
+
+    def test_very_short_silences_can_be_requested(self):
+        levels = [-13] * 20 + [-50] * 4 + [-13] * 20
+        result = intervals_from_levels(levels, -30, 0, 0.02, 0.05, 0)
+        self.assertEqual(len(result), 1)
+        self.assertAlmostEqual(result[0]["durationSeconds"], 0.08)
+
+    def test_voice_detector_finds_pauses_over_loud_background(self):
+        # Fondo a -22 dB: por volumen no es pausa, pero ahí no hay voz.
+        levels = [-13] * 60 + [-22] * 40 + [-13] * 60
+        voice = [True] * 60 + [False] * 40 + [True] * 60
+        self.assertEqual(intervals_from_levels(levels, -42, 0, 0.02, 0.4, 0.1), [])
+        self.assertEqual(len(intervals_from_levels(levels, -42, 0, 0.02, 0.4, 0.1, voice)), 1)
+        # Lo que suena tan fuerte como la voz (risas, música) no se quita.
+        loud = [-13] * 160
+        self.assertEqual(intervals_from_levels(loud, -42, 0, 0.02, 0.4, 0.1, voice), [])
 
     def test_noisy_room_is_detected_adaptively(self):
         # Ruido constante a -35 dB con voz a -17 dB. Un umbral fijo de -42
@@ -45,19 +62,13 @@ class SilenceTests(unittest.TestCase):
 
     def test_quiet_voice_is_not_cut(self):
         levels = [-38, -37, -40, -36, -39] * 10
-        result = intervals_from_levels(levels, -30, 0, 0.02, 0.3, 0.05)
+        result = intervals_from_levels(levels, -42, 0, 0.02, 0.3, 0.05)
         self.assertEqual(result, [])
 
     def test_brief_noise_inside_pause_does_not_split_it(self):
         levels = [-18] * 8 + [-58] * 15 + [-20] * 2 + [-58] * 15 + [-18] * 8
         result = intervals_from_levels(levels, -42, 0, 0.02, 0.3, 0.05)
         self.assertEqual(len(result), 1)
-
-    def test_aggressiveness_control_moves_adaptive_threshold(self):
-        levels = [-55] * 30 + [-20] * 30
-        conservative = effective_threshold_for_levels(levels, -54)
-        aggressive = effective_threshold_for_levels(levels, -30)
-        self.assertGreater(aggressive, conservative)
 
     def test_kept_segments_are_inverse(self):
         result = invert_intervals(

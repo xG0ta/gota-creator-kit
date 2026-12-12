@@ -2675,9 +2675,9 @@ function buildPanel() {
   minimumSilenceLabel.appendChild(minimumSilence);
   const minimumSilenceInput = makeElement("input");
   minimumSilenceInput.type = "number";
-  minimumSilenceInput.min = "0.1";
+  minimumSilenceInput.min = "0.02";
   minimumSilenceInput.max = "5";
-  minimumSilenceInput.step = "0.05";
+  minimumSilenceInput.step = "0.01";
   minimumSilenceInput.value = "0.4";
   minimumSilenceInput.style.marginTop = "5px";
   minimumSilenceInput.style.width = "100%";
@@ -4601,8 +4601,8 @@ let silenceDiagnosticLogs = [];
       ) {
         throw new Error("Escribe un nivel entre -96 y 0 dB.");
       }
-      if (!Number.isFinite(manualMinimum) || manualMinimum < 0.1 || manualMinimum > 5) {
-        throw new Error("Escribe una duración entre 0.10 y 5.00 segundos.");
+      if (!Number.isFinite(manualMinimum) || manualMinimum < 0.02 || manualMinimum > 5) {
+        throw new Error("Escribe una duración entre 0.02 y 5.00 segundos.");
       }
       if (!Number.isFinite(manualPadding) || manualPadding < 0 || manualPadding > 1) {
         throw new Error("Escribe una protección entre 0 y 1 segundo.");
@@ -4685,7 +4685,7 @@ let silenceDiagnosticLogs = [];
       );
       const calibration = silenceAnalyses[0]?.result;
       const calibrationHint = calibration?.diagnostics
-        ? `\nCalibración inteligente: ruido ${calibration.diagnostics.noiseReferenceDb} dB, ` +
+        ? `\nMedido en el clip: fondo ${calibration.diagnostics.noiseReferenceDb} dB, ` +
           `voz ${calibration.diagnostics.speechReferenceDb} dB, ` +
           `corte ${Number(calibration.effectiveThresholdDb).toFixed(1)} dB.`
         : "";
@@ -4697,7 +4697,7 @@ let silenceDiagnosticLogs = [];
         `Tiempo que puede retirarse: ${formatTimecode(savedSeconds)}` +
         calibrationHint +
         (thresholdLimited
-          ? "\nNivel ajustado automáticamente según el ruido y la voz del clip."
+          ? "\nModo automático: el nivel se ajustó al ruido y a la voz del clip."
           : "") +
         (examples.length
           ? `\n\nPrimeros resultados:\n${examples.join("\n")}`
