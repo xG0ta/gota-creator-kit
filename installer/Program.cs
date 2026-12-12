@@ -17,7 +17,7 @@ internal static class Program
         "com.xg0ta.autoframe",
         "com.xg0ta.gotacreatorkit"
     };
-    private const string PackageVersion = "3.3.16";
+    private const string PackageVersion = "3.3.17";
     private static readonly string InstallDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "AutoFrameByGota");

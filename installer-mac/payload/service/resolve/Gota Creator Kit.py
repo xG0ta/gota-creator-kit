@@ -19,7 +19,7 @@ import time
 import urllib.error
 import urllib.request
 
-CURRENT_VERSION = "3.3.16"
+CURRENT_VERSION = "3.3.17"
 SERVICE_URL = "http://127.0.0.1:8765"
 UPDATE_MANIFEST_URL = (
     "https://api.github.com/repos/xG0ta/gota-creator-kit/contents/latest.json?ref=main"
@@ -34,7 +34,7 @@ SILENCE_PRESETS = {
                   (-42, "Automático inteligente (recomendado)"), (-48, "-48 dB"),
                   (-54, "-54 dB (conservador)"), (-60, "-60 dB (solo silencio claro)"),
                   (None, "Valor personalizado")],
-    "MinSilence": [(0.25, "0.25 s (cortes rápidos)"), (0.4, "0.40 s (recomendado)"), (0.6, "0.60 s"),
+    "MinSilence": [(0.05, "0.05 s (muy agresivo)"), (0.1, "0.10 s"), (0.25, "0.25 s (cortes rápidos)"), (0.4, "0.40 s (recomendado)"), (0.6, "0.60 s"),
                    (1.0, "1.00 s"), (1.5, "1.50 s (solo pausas largas)"), (None, "Valor personalizado")],
     "Padding": [(0.05, "Corta (0.05 s)"), (0.12, "Natural (0.12 s, recomendado)"), (0.2, "Segura (0.20 s)"),
                 (0.3, "Muy segura (0.30 s)"), (None, "Valor personalizado")],
@@ -726,6 +726,23 @@ def kept_ranges(result: dict) -> list[tuple[float, float]]:
             if float(part["endSeconds"]) - float(part["startSeconds"]) >= 0.05]
 
 
+def silence_hint(result: dict) -> str:
+    """Qué tan fuerte suenan el fondo y la voz del clip, para elegir el nivel."""
+    info = result.get("diagnostics") or {}
+    try:
+        noise, voice = float(info["noiseReferenceDb"]), float(info["speechReferenceDb"])
+        used = float(result["effectiveThresholdDb"])
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if info.get("automatic"):
+        return (f" En este clip las partes bajas suenan a {noise:.0f} dB y la voz a {voice:.0f} dB.")
+    text = (f" Nivel usado: {used:g} dB. En este clip las partes bajas suenan a {noise:.0f} dB "
+            f"y la voz a {voice:.0f} dB.")
+    if used > voice - 10:
+        text += f" Ojo: ese nivel ya puede cortar palabras; baja a {voice - 12:.0f} dB o menos."
+    return text
+
+
 def silence_markers(result: dict) -> list[dict]:
     return [{"start": float(s["startSeconds"]), "end": float(s["endSeconds"]),
              "name": "Silencio (Gota)", "note": f"{float(s['durationSeconds']):.1f} s", "id": index}
@@ -1066,14 +1083,14 @@ class Panel:
                     ui.DoubleSpinBox({"ID": "Threshold", "Weight": 1, "Minimum": -96, "Maximum": 0,
                                       "SingleStep": 1, "Decimals": 1, "Value": -42, "Suffix": " dB"}),
                 ]),
-                label("Si no estás seguro, deja «Automático inteligente»: el motor se adapta "
-                      "al ruido y al volumen de la voz.", Weight=0, MinimumSize=[300, 30],
+                label("«Automático inteligente» reconoce la voz aunque haya ruido de fondo. Cualquier "
+                      "otro nivel se usa tal cual: más cerca de 0 dB quita más.", Weight=0, MinimumSize=[300, 30],
                       StyleSheet="color: #888888; font-size: 10px;"),
                 label("Duración mínima del silencio", Weight=0),
                 ui.HGroup({"Weight": 0}, [
                     ui.ComboBox({"ID": "MinSilencePreset", "Weight": 3}),
-                    ui.DoubleSpinBox({"ID": "MinSilence", "Weight": 1, "Minimum": 0.1, "Maximum": 5,
-                                      "SingleStep": 0.05, "Decimals": 2, "Value": 0.4, "Suffix": " s"}),
+                    ui.DoubleSpinBox({"ID": "MinSilence", "Weight": 1, "Minimum": 0.02, "Maximum": 5,
+                                      "SingleStep": 0.01, "Decimals": 2, "Value": 0.4, "Suffix": " s"}),
                 ]),
                 label("Protección de palabras", Weight=0),
                 ui.HGroup({"Weight": 0}, [
@@ -1277,12 +1294,12 @@ class Panel:
                 text = (f"Encontré {count} silencios en «{source.name}»: se quitan "
                         f"{clock(result.get('removedDurationSeconds', 0))} de "
                         f"{clock(result.get('durationSeconds', 0))}. Ahora márcalos, quítalos en esta "
-                        f"línea de tiempo o crea una nueva sin ellos.")
+                        f"línea de tiempo o crea una nueva sin ellos." + silence_hint(result))
             else:
                 text = (f"No encontré silencios en «{source.name}» "
-                        f"({clock(result.get('durationSeconds', 0))} analizados). Prueba "
-                        "«-36 dB» o «-30 dB (agresivo)» en «Nivel considerado silencio», "
-                        "o una duración mínima más corta.")
+                        f"({clock(result.get('durationSeconds', 0))} analizados)."
+                        + silence_hint(result) + " Prueba una duración mínima más corta "
+                        "o un nivel más cercano a 0 dB.")
         else:
             self.moments = (source, result)
             clips = result.get("clips") or []
