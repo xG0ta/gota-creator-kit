@@ -90,13 +90,37 @@ def require_license() -> dict:
         return license_data
     if license_data.get("status") == "different_device":
         raise GotaError(
-            "La licencia guardada es de otro equipo. Ábrela desde el panel de "
-            "Premiere en esta computadora o pide una nueva."
+            "La licencia guardada es de otro equipo. Escribe tu clave arriba y "
+            "presiona «Activar»."
         )
     raise GotaError(
-        "No hay una licencia vigente. Actívala en el panel de Gota Creator Kit "
-        "dentro de Premiere (Licencia por código)."
+        "No hay una licencia vigente. Escribe tu clave arriba y presiona «Activar»."
     )
+
+
+def activate_license(code: str) -> dict:
+    """Activa la clave en el motor; Premiere y DaVinci usan la misma licencia."""
+    code = (code or "").strip()
+    if len(code) < 4:
+        raise GotaError("Escribe o pega tu clave completa y presiona «Activar».")
+    result = _request("POST", "/v4/license/activate",
+                      {"code": code, "deviceId": device_id()}, timeout=60.0) or {}
+    if not result.get("active"):
+        raise GotaError("El servidor no activó esa clave. Revísala e inténtalo de nuevo.")
+    return result
+
+
+def license_text(data: dict) -> str:
+    """Una línea con el estado de la licencia."""
+    days = data.get("daysRemaining")
+    left = "" if days is None else " · queda 1 día" if int(days) == 1 else f" · quedan {int(days)} días"
+    if data.get("active"):
+        if data.get("grace"):
+            return f"🕒 Prueba gratis{left}"
+        return f"✅ Licencia activa{' · sin vencimiento' if data.get('perpetual') else left}"
+    if data.get("status") == "grace_expired":
+        return "🔒 La prueba gratis terminó: escribe tu clave"
+    return "🔒 Sin licencia vigente: escribe tu clave"
 
 
 def start_job(path: str, body: dict) -> str:
@@ -1072,6 +1096,12 @@ class Panel:
                 label(f"<b>Gota Creator Kit ☔</b> para DaVinci Resolve · {CURRENT_VERSION}", Weight=0),
                 label("", ID="Update", Weight=0, Hidden=True),
                 ui.Button({"ID": "Download", "Text": "Descargar la actualización", "Weight": 0, "Hidden": True}),
+                ui.HGroup({"Weight": 0}, [
+                    label("Licencia", ID="License", Weight=3),
+                    ui.LineEdit({"ID": "LicenseCode", "Weight": 3,
+                                 "PlaceholderText": "Pega aquí tu clave"}),
+                    ui.Button({"ID": "ActivateLicense", "Text": "Activar", "Weight": 1}),
+                ]),
                 ui.HGroup({"Weight": 0, "Spacing": 18}, [
                 ui.VGroup({"Spacing": 6}, [
                 label("<b>Quitar silencios</b>", Weight=0),
@@ -1170,6 +1200,7 @@ class Panel:
             "MarkMoments": self.on_mark_moments, "BuildMoments": self.on_build_moments,
             "MakeReels": self.on_make_reels, "MakeCaptions": self.on_make_captions,
             "Cancel": self.on_cancel, "Download": self.on_download,
+            "ActivateLicense": self.on_activate_license,
         }
         for element, handler in handlers.items():
             win.On[element].Clicked = self._guard(handler)
@@ -1478,6 +1509,22 @@ class Panel:
                 pass
         self.dispatcher.ExitLoop()
 
+    def on_activate_license(self) -> None:
+        self.status("Activando la clave…")
+        result = activate_license(self.find("LicenseCode").Text)
+        self.find("LicenseCode").Text = ""
+        self.find("License").Text = license_text(result)
+        self.status("Listo: la clave quedó activada en esta computadora. También sirve para "
+                    "el panel de Premiere.")
+
+    def show_license(self) -> None:
+        try:
+            data = _request("POST", "/v4/license/status", {"deviceId": device_id()}, timeout=5.0) or {}
+            text = license_text(data)
+        except GotaError as error:
+            text = f"⚠️ {error}"
+        self.find("License").Text = text
+
     def show_update(self) -> None:
         self.update = check_update()
         if not self.update:
@@ -1502,6 +1549,10 @@ class Panel:
         try:
             self.show_update()
         except Exception:  # noqa: BLE001 - sin internet se sigue sin aviso
+            pass
+        try:
+            self.show_license()
+        except Exception:  # noqa: BLE001 - la licencia se vuelve a revisar al usar cada función
             pass
         self.win.Show()
         self.dispatcher.RunLoop()

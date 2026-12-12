@@ -3,6 +3,7 @@ import importlib.util
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from service import resolve_scripts
 
@@ -10,6 +11,26 @@ SCRIPT = Path(resolve_scripts.__file__).resolve().parent / "resolve" / "Gota Cre
 spec = importlib.util.spec_from_file_location("gota_resolve_panel", SCRIPT)
 panel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(panel)
+
+
+class LicenseTests(unittest.TestCase):
+    def test_texts(self):
+        text = panel.license_text
+        self.assertIn("sin vencimiento", text({"active": True, "perpetual": True}))
+        self.assertIn("quedan 12 días", text({"active": True, "daysRemaining": 12}))
+        self.assertIn("queda 1 día", text({"active": True, "grace": True, "daysRemaining": 1}))
+        self.assertIn("terminó", text({"active": False, "status": "grace_expired", "daysRemaining": 0}))
+
+    def test_activation_uses_the_premiere_device_id(self):
+        calls = []
+        def request(method, path, body=None, timeout=0):
+            calls.append((path, body))
+            return {"active": True, "perpetual": True}
+        with patch.object(panel, "_request", request):
+            panel.activate_license("  CLAVE1 ")
+            with self.assertRaises(panel.GotaError):
+                panel.activate_license(" ")
+        self.assertEqual(calls, [("/v4/license/activate", {"code": "CLAVE1", "deviceId": panel.device_id()})])
 
 
 class FakeMediaItem:

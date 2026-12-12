@@ -79,7 +79,15 @@ launchctl bootout "gui/$UID/com.xg0ta.gotacreatorkit" 2>/dev/null || true
 # Cada actualización instala un motor limpio. Esto evita que un módulo viejo,
 # caché de Python o archivos de pruebas de una edición anterior sobrevivan y
 # apunten a la lógica antigua de licencias.
-rm -rf "$INSTALL_DIR/service" "$INSTALL_DIR/service_v2"
+# Lo único que se conserva es la licencia del usuario (igual que en Windows).
+if [ -d "$INSTALL_DIR/service" ]; then
+  find "$INSTALL_DIR/service" -mindepth 1 -maxdepth 1 \
+    ! -name "gota-license.json" \
+    ! -name "gota-cloud-license.json" \
+    ! -name "gota-first-run.json" \
+    -exec rm -rf {} +
+fi
+rm -rf "$INSTALL_DIR/service_v2"
 ditto "$PAYLOAD_DIR/service" "$INSTALL_DIR/service"
 ditto "$PAYLOAD_DIR/service_v2" "$INSTALL_DIR/service_v2"
 cp "$PAYLOAD_DIR/Supervisor.sh" "$INSTALL_DIR/Supervisor.sh"
