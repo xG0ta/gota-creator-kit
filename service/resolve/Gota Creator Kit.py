@@ -489,7 +489,7 @@ class ResolveBridge:
     def _apply_transform(item, move: dict) -> bool:
         values = {
             "ZoomX": move["zoom"], "ZoomY": move["zoom"],
-            "Pan": RESOLVE_PAN_PER_PIXEL * move["panX"], "Tilt": RESOLVE_TILT_PER_PIXEL * move["panY"],
+            "Pan": RESOLVE_PAN_PER_PIXEL * move["panX"], "Tilt": move["tilt"],
             "CropTop": move["cropTop"], "CropBottom": move["cropBottom"],
         }
         done = True
@@ -814,10 +814,11 @@ MIN_PIECE_SECONDS = 0.3
 # Medido en Resolve Studio 21.2 con línea de tiempo 1080×1920 (igual con proyecto 1080p o
 # 4K, y con video 1080p o 720p): el video se ajusta a lo ancho; el zoom es alrededor del
 # centro; «Pan» +1 mueve la imagen 1 px a la derecha (sin multiplicar por el zoom);
-# «Tilt» +1 la SUBE solo 0.3164 px (= (1080/1920)²); CropTop/CropBottom van en píxeles
-# de la línea de tiempo de la imagen ajustada, antes del zoom.
+# «Tilt» +1 la SUBE (alto del video ajustado / 1920) px: 0.3164 con video 16:9 y 0.5625
+# con video cuadrado (DJI 3840×3840, medido el 15-dic-2026; antes se usaba 0.3164 para
+# todo y en la pantalla dividida quedaban franjas negras). CropTop/CropBottom van en
+# píxeles de la imagen ajustada, antes del zoom (igual en 16:9 y cuadrado).
 RESOLVE_PAN_PER_PIXEL = 1.0
-RESOLVE_TILT_PER_PIXEL = -1.0 / 0.31640625
 
 
 # --------------------------------------------------------------- subtítulos
@@ -918,6 +919,7 @@ def reel_transform(crop: dict, src_w: float, src_h: float,
     image_bottom = image_top + image_h
     return {
         "zoom": zoom, "panX": pan_x, "panY": pan_y,
+        "tilt": -pan_y * REEL_H / fitted_h,
         "cropTop": max(0.0, (top - image_top) / zoom) if top > 0 else 0.0,
         "cropBottom": max(0.0, (image_bottom - bottom) / zoom) if bottom < REEL_H else 0.0,
     }

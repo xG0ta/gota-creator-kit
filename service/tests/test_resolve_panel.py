@@ -13,6 +13,16 @@ panel = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(panel)
 
 
+class TiltTests(unittest.TestCase):
+    def test_tilt_depends_on_the_fitted_height(self):
+        crop = {"centerX": 0.5, "centerY": 0.2, "width": 0.3, "height": 0.3}
+        wide = panel.reel_transform(crop, 1920, 1080)
+        square = panel.reel_transform(crop, 3840, 3840)
+        # Medido en Resolve 21.2: Tilt +1 sube 0.3164 px (16:9) y 0.5625 px (cuadrado).
+        self.assertAlmostEqual(-wide["tilt"] * 0.31640625, wide["panY"], places=6)
+        self.assertAlmostEqual(-square["tilt"] * 0.5625, square["panY"], places=6)
+
+
 class LicenseTests(unittest.TestCase):
     def test_texts(self):
         text = panel.license_text
